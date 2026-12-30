@@ -1,0 +1,380 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+/// `blood-agent-journal`: an agent loop against an OpenAI-compatible
+/// `/v1/chat/completions` endpoint with tool calls and a hash-chained JSONL
+/// journal that can be verified and replayed offline.
+namespace blood_agent_journal
+
+/// Lowercase hex of a 32-byte digest.
+fn hex32(d: [u8; 32]) -> str {
+    let bytes: [u8] = d
+    let s: str = ""
+    std.enc.push_hex(mut s, bytes, 32)
+    s
+}
+
+/// BLAKE3 of `text`, as lowercase hex.
+pub fn blake3_hex(text: str) -> str {
+    let bytes: [u8] = text
+    hex32(std.hash.blake3(bytes))
+}
+
+/// One step of the agent's journal.
+@derive(std.Json)
+pub struct JournalRecord {
+    step: u64
+    kind: str
+    model: str
+    tool: str
+    args: str
+    result: str
+    prev: str
+    hash: str
+}
+
+const SEP: str = "\n--\n"
+
+fn record_body(r: JournalRecord) -> str {
+    "${r.step}${SEP}${r.kind}${SEP}${r.model}${SEP}${r.tool}${SEP}${r.args}${SEP}${r.result}"
+}
+
+pub fn record_hash(prev: str, r: JournalRecord) -> str {
+    blake3_hex("${prev}${SEP}${record_body(r)}")
+}
+
+/// Append a step to the journal, chained to the previous record's hash.
+pub fn push_record(mut journal: Vec<JournalRecord>, step: u64, kind: str, model: str, tool: str, args: str, result: str) {
+    let prev = if journal.len() == 0 { "genesis".clone() } else { journal[journal.len() - 1].hash.clone() }
+    let body = JournalRecord {
+        step: step
+        kind: kind.clone()
+        model: model.clone()
+        tool: tool.clone()
+        args: args.clone()
+        result: result.clone()
+        prev: prev.clone()
+        hash: ""
+    }
+    let h = record_hash(prev, body)
+    let rec = JournalRecord {
+        step: body.step
+        kind: body.kind
+        model: body.model
+        tool: body.tool
+        args: body.args
+        result: body.result
+        prev: body.prev
+        hash: h
+    }
+    journal.push(rec)
+}
+
+/// Check a journal chain. Returns one problem string per broken record; empty
+/// means the chain is intact.
+pub fn verify_chain(journal: Vec<JournalRecord>) -> Vec<str> {
+    let problems: Vec<str> = Vec.new()
+    let prev: str = "genesis".clone()
+    let i: u64 = 0
+    while i < journal.len() {
+        let r = journal[i]
+        if r.prev != prev {
+            problems.push("step ${r.step}: prev mismatch")
+        }
+        let h = record_hash(r.prev, r)
+        if h != r.hash {
+            problems.push("step ${r.step}: hash mismatch")
+        }
+        prev = r.hash.clone()
+        i = i + 1
+    }
+    problems
+}
+
+/// The journal as JSONL text (one record per line).
+pub fn journal_text(journal: Vec<JournalRecord>) -> str {
+    let out: str = ""
+    for r in journal {
+        out = "${out}${std.json.encode(r)}\n"
+    }
+    out
+}
+
+/// Parse JSONL journal text.
+pub fn parse_journal(text: str) -> Vec<JournalRecord> fails { std.json.Bad } {
+    let records: Vec<JournalRecord> = Vec.new()
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.len() == 0 { continue }
+        let r = std.json.decode<JournalRecord>(t)?
+        records.push(r)
+    }
+    records
+}
+
+/// Dispatch a tool call by name.
+pub fn run_tool(name: str, args: str) -> str {
+    match name {
+        "echo" => args_text(args)
+        "count" => std.text.show(args_text(args).len())
+        "upper" => std.text.upper(args_text(args))
+        _ => ""
+    }
+}
+
+@derive(std.Json)
+struct ToolArgs {
+    text: str
+}
+
+/// The `text` field of a tool-call argument JSON object (raw args if unparsable).
+fn args_text(args: str) -> str {
+    let t = try { std.json.decode<ToolArgs>(args)?.text.clone() } catch { _ => args.clone() }
+    t
+}
+
+/// One tool call the model asked for.
+@derive(std.Json)
+pub struct ToolCallFunction {
+    name: str
+    arguments: str
+}
+
+@derive(std.Json)
+pub struct ToolCall {
+    id: str
+    function: ToolCallFunction
+}
+
+@derive(std.Json)
+pub struct ChatMessage {
+    role: str
+    content: str
+    @std.Json(default: true) tool_calls: Vec<ToolCall>
+}
+
+@derive(std.Json)
+pub struct ChatChoice {
+    index: u64
+    message: ChatMessage
+    finish_reason: str
+}
+
+@derive(std.Json)
+pub struct ChatResponse {
+    model: str
+    choices: Vec<ChatChoice>
+}
+
+/// The static tools advertised to the model (OpenAI tool schema).
+pub fn tools_json() -> str {
+    r#"[{"type":"function","function":{"name":"echo","description":"Return the argument text unchanged.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo back."}},"required":["text"]}}},{"type":"function","function":{"name":"count","description":"Return the number of bytes in the argument text.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to measure."}},"required":["text"]}}},{"type":"function","function":{"name":"upper","description":"Return the argument text in upper case.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to upper-case."}},"required":["text"]}}}]"#
+}
+
+@derive(std.Json)
+struct ReqMessage {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+struct ChatRequest {
+    model: str
+    messages: Vec<ReqMessage>
+    stream: bool
+    tools: std.json.Value
+}
+
+/// Build an OpenAI-compatible chat-completions request body for one prompt.
+pub fn request_body(model: str, prompt: str) -> str {
+    let msgs: Vec<ReqMessage> = Vec.new()
+    msgs.push(ReqMessage { role: "user".clone(), content: prompt.clone() })
+    let req = ChatRequest {
+        model: model.clone()
+        messages: msgs
+        stream: false
+        tools: std.json.decode<std.json.Value>(tools_json()) ?? std.json.Value.Null
+    }
+    std.json.encode(req)
+}
+
+/// One chat-completions HTTP round trip.
+pub fn chat_request(endpoint: str, model: str, prompt: str) -> ChatResponse needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let body = request_body(model, prompt)
+    let request = http.ClientRequest.post(endpoint)
+        .with_timeout(http.ClientTimeout { total_ms: 60_000 })
+        .with_json_body(body)
+    let resp = http.Client.execute(request)?.filter_status_ok()?
+    let text = resp.text()?
+    std.json.decode<ChatResponse>(text)?
+}
+
+/// Result of a full agent loop.
+pub struct LoopResult {
+    content: str
+    steps: u64
+    journal: Vec<JournalRecord>
+}
+
+/// Run the agent loop: send `prompt`, execute any tool call, feed the result
+/// back, and stop when the model names no tool or `max_steps` is reached.
+pub fn run_agent(endpoint: str, model: str, prompt: str, max_steps: u64) -> LoopResult needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let journal: Vec<JournalRecord> = Vec.new()
+    let transcript: str = prompt.clone()
+    let step: u64 = 0
+    let final: str = ""
+    let done: bool = false
+    while step < max_steps && !done {
+        let reply = chat_request(endpoint, model, transcript)?
+        if reply.choices.len() == 0 {
+            push_record(mut journal, step, "model", model, "", "", "(empty reply)")
+            done = true
+            break
+        }
+        let msg = reply.choices[0].message
+        if msg.tool_calls.len() == 0 {
+            final = msg.content.clone()
+            push_record(mut journal, step, "final", model, "", "", final.clone())
+            done = true
+        } else {
+            let call = msg.tool_calls[0]
+            let name = call.function.name.clone()
+            let args = call.function.arguments.clone()
+            let out = run_tool(name, args)
+            push_record(mut journal, step, "tool", model, name, args, out.clone())
+            transcript = "${transcript}\n\nThe tool ${name} returned: ${out}\nNow answer the user."
+            step = step + 1
+        }
+    }
+    LoopResult { content: final, steps: step, journal: journal }
+}
+
+/// Replay a journal offline: re-run each `tool` record's tool call and report
+/// whether its result matches the recorded one. Returns problem strings.
+pub fn replay_problems(journal: Vec<JournalRecord>) -> Vec<str> {
+    let problems: Vec<str> = Vec.new()
+    for r in journal {
+        if r.kind == "tool" {
+            let out = run_tool(r.tool, r.args)
+            if out != r.result {
+                problems.push("step ${r.step}: ${r.tool} replayed to a different result")
+            }
+        }
+    }
+    problems
+}
+
+/// Run the agent loop against a fixed list of replies (no network), recording
+/// the same journal as `run_agent`. The stub twin for tests and `demo`.
+pub fn run_stub_loop(replies: Vec<ToolCallPlan>, max_steps: u64, model: str) -> LoopResult {
+    let journal: Vec<JournalRecord> = Vec.new()
+    let step: u64 = 0
+    let final: str = ""
+    let i: u64 = 0
+    while i < replies.len() && step < max_steps {
+        let r = replies[i]
+        i = i + 1
+        if r.tool == "" {
+            final = r.content.clone()
+            push_record(mut journal, step, "final", model, "", "", final.clone())
+            break
+        }
+        let out = run_tool(r.tool, r.args)
+        push_record(mut journal, step, "tool", model, r.tool, r.args, out.clone())
+        step = step + 1
+    }
+    LoopResult { content: final, steps: step, journal: journal }
+}
+
+/// One scripted model reply for the stub loop.
+pub struct ToolCallPlan {
+    content: str
+    tool: str
+    args: str
+}
+
+test "the tool dispatcher handles echo, count and upper" {
+    assert run_tool("echo", r#"{"text":"hi"}"#) == "hi"
+    assert run_tool("count", r#"{"text":"hello"}"#) == "5"
+    assert run_tool("upper", r#"{"text":"abc"}"#) == "ABC"
+}
+
+test "a journal records a hash chain that verifies" {
+    let journal: Vec<JournalRecord> = Vec.new()
+    push_record(mut journal, 0, "tool", "stub", "echo", r#"{"text":"hi"}"#, "hi")
+    push_record(mut journal, 1, "final", "stub", "", "", "done")
+    assert journal.len() == 2
+    assert verify_chain(journal).len() == 0
+    assert journal[0].prev == "genesis"
+    assert journal[1].prev == journal[0].hash
+}
+
+test "tampering with a record breaks the chain" {
+    let journal: Vec<JournalRecord> = Vec.new()
+    push_record(mut journal, 0, "tool", "stub", "count", r#"{"text":"hi"}"#, "2")
+    push_record(mut journal, 1, "final", "stub", "", "", "done")
+    let bad: Vec<JournalRecord> = Vec.new()
+    bad.push(JournalRecord { step: 0, kind: "tool", model: "stub", tool: "count", args: r#"{"text":"hi"}"#, result: "99", prev: "genesis", hash: journal[0].hash.clone() })
+    bad.push(journal[1].clone())
+    assert verify_chain(bad).len() >= 1
+}
+
+test "journal text round-trips" {
+    let journal: Vec<JournalRecord> = Vec.new()
+    push_record(mut journal, 0, "final", "stub", "", "", "ok")
+    let text = journal_text(journal)
+    let back = parse_journal(text)?
+    assert back.len() == 1
+    assert back[0].result == "ok"
+}
+
+test "the stub loop journals a tool step then a final answer" {
+    let replies: Vec<ToolCallPlan> = Vec.new()
+    replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hi"}"# })
+    replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
+    let res = run_stub_loop(replies, 4, "stub")
+    assert res.content == "done"
+    assert res.journal.len() == 2
+    assert res.journal[0].kind == "tool"
+    assert res.journal[1].kind == "final"
+    assert verify_chain(res.journal).len() == 0
+    assert replay_problems(res.journal).len() == 0
+}
+
+test "the loop stops at max_steps" {
+    let replies: Vec<ToolCallPlan> = Vec.new()
+    replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hi"}"# })
+    replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
+    let res = run_stub_loop(replies, 1, "stub")
+    assert res.journal.len() == 1
+    assert res.content == ""
+}
+
+test "the agent loop parses a tool call from the chat endpoint" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"count","arguments":"{\"text\":\"hello\"}"}}]},"finish_reason":"tool_calls"}]}"#)
+        let reply = chat_request("https://ollama.test/v1/chat/completions", "stub", "count hello")?
+        assert reply.choices.len() == 1
+        assert reply.choices[0].message.tool_calls.len() == 1
+        assert reply.choices[0].message.tool_calls[0].function.name == "count"
+        assert run_tool(reply.choices[0].message.tool_calls[0].function.name, reply.choices[0].message.tool_calls[0].function.arguments) == "5"
+    }
+}
+
+test "the agent loop returns a final answer with no tool call" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"The count is 5."},"finish_reason":"stop"}]}"#)
+        let res = run_agent("https://ollama.test/v1/chat/completions", "stub", "count hello", 4)?
+        assert res.content == "The count is 5."
+        assert res.journal.len() == 1
+        assert res.journal[0].kind == "final"
+        assert verify_chain(res.journal).len() == 0
+    }
+}
+
+test "the request body carries the model and the tool schemas" {
+    let body = request_body("qwen-test", "hello")
+    assert body.contains("qwen-test")
+    assert body.contains("\"tools\"")
+    assert body.contains("\"count\"")
+}

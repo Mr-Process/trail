@@ -1,0 +1,81 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+/// `blood-agent-journal` CLI: chat loop, verify, replay, demo.
+namespace blood_agent_journal_cli
+
+const DEFAULT_ENDPOINT: str = "http://127.0.0.1:11434/v1/chat/completions"
+const DEFAULT_MODEL: str = "qwen4-35b-a3b-abliterate:32k"
+
+fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${s}\n")?
+}
+
+fn run_demo() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let replies: Vec<blood_agent_journal.ToolCallPlan> = Vec.new()
+    replies.push(blood_agent_journal.ToolCallPlan { content: "", tool: "count", args: r#"{"text":"hello"}"# })
+    replies.push(blood_agent_journal.ToolCallPlan { content: "The count is 5.", tool: "", args: "" })
+    let res = blood_agent_journal.run_stub_loop(replies, 4, "stub")
+    write_line("content: ${res.content}")?
+    write_line(blood_agent_journal.journal_text(res.journal))?
+    let problems = blood_agent_journal.verify_chain(res.journal)
+    write_line("verify: ${problems.len()} problems")?
+}
+
+fn run_verify(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    let journal = blood_agent_journal.parse_journal(text)?
+    let problems = blood_agent_journal.verify_chain(journal)
+    let replayed = blood_agent_journal.replay_problems(journal)
+    write_line("records: ${journal.len()}")?
+    write_line("chain problems: ${problems.len()}")?
+    write_line("replay problems: ${replayed.len()}")?
+    if problems.len() == 0 && replayed.len() == 0 {
+        write_line("OK")?
+    } else {
+        write_line("FAIL")?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, http.ClientError } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            write_line("usage: blood-agent-journal chat MODEL PROMPT [ENDPOINT] [JOURNAL] | verify FILE | replay FILE | demo")?
+            return
+        }
+        let cmd = args[0].clone()
+        if cmd == "demo" {
+            run_demo()?
+            return
+        }
+        if cmd == "verify" || cmd == "replay" {
+            if args.len() < 2 {
+                write_line("usage: blood-agent-journal ${cmd} FILE")?
+                return
+            }
+            run_verify(args[1])?
+            return
+        }
+        if cmd == "chat" {
+            if args.len() < 3 {
+                write_line("usage: blood-agent-journal chat MODEL PROMPT [ENDPOINT] [JOURNAL]")?
+                return
+            }
+            let model = args[1].clone()
+            let prompt = args[2].clone()
+            let endpoint = if args.len() > 3 { args[3].clone() } else { DEFAULT_ENDPOINT.clone() }
+            let journal_path = if args.len() > 4 { args[4].clone() } else { "".clone() }
+            let res = blood_agent_journal.run_agent(endpoint, model, prompt, 6)?
+            write_line(res.content)?
+            if journal_path != "" {
+                let text = blood_agent_journal.journal_text(res.journal)
+                let bytes: [u8] = text
+                std.sys.Fs.write_atomic(journal_path, bytes)?
+                write_line("journal: ${journal_path} (${res.journal.len()} records)")?
+            }
+            return
+        }
+        write_line("unknown command: ${cmd}")?
+    }
+}

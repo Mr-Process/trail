@@ -1,0 +1,11 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+Package {
+    name: "blood_agent_journal_cli"
+    entry: "blood_agent_journal_cli.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "blood_agent_journal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
