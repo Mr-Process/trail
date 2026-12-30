@@ -132,12 +132,18 @@ pub fn parse_journal(text: str) -> Vec<JournalRecord> fails { std.json.Bad } {
     records
 }
 
-/// Dispatch a tool call by name.
-pub fn run_tool(name: str, args: str) -> str {
+/// Dispatch a tool call by name. Pure tools (echo, count, upper) plus the
+/// filesystem and fetch tools added in v0.4.0 (BP25).
+pub fn run_tool(name: str, args: str) -> str needs { std.sys.Fs, http.Client } {
     match name {
         "echo" => args_text(args)
         "count" => std.text.show(args_text(args).len())
         "upper" => std.text.upper(args_text(args))
+        "read_file" => tool_read_file(args)
+        "write_file" => tool_write_file(args)
+        "list" => tool_list(args)
+        "search" => tool_search(args)
+        "fetch" => tool_fetch(args)
         _ => ""
     }
 }
@@ -145,6 +151,84 @@ pub fn run_tool(name: str, args: str) -> str {
 @derive(std.Json)
 struct ToolArgs {
     text: str
+}
+
+@derive(std.Json)
+struct PathArgs {
+    path: str
+}
+
+@derive(std.Json)
+struct WriteArgs {
+    path: str
+    text: str
+}
+
+@derive(std.Json)
+struct SearchArgs {
+    path: str
+    query: str
+}
+
+@derive(std.Json)
+struct FetchArgs {
+    url: str
+}
+
+/// Read a UTF-8 text file. Returns an error string instead of failing.
+fn tool_read_file(args: str) -> str needs { std.sys.Fs } {
+    let a = try { std.json.decode<PathArgs>(args)? } catch { _ => return "error: bad arguments, expected {\"path\"}".clone() }
+    let text = try { std.sys.Fs.read_text(a.path.clone())? } catch { _ => return "error: could not read ${a.path}".clone() }
+    text
+}
+
+/// Write text to a file (creating parent directories). Returns a short receipt.
+fn tool_write_file(args: str) -> str needs { std.sys.Fs } {
+    let a = try { std.json.decode<WriteArgs>(args)? } catch { _ => return "error: bad arguments, expected {\"path\",\"text\"}".clone() }
+    let bytes: [u8] = a.text.clone()
+    let wrote = try { std.sys.Fs.write_atomic(a.path.clone(), bytes)? } catch { _ => return "error: could not write ${a.path}".clone() }
+    "wrote ${a.text.len()} bytes to ${a.path}"
+}
+
+/// List a directory, one entry name per line (sorted), directories marked `/`.
+fn tool_list(args: str) -> str needs { std.sys.Fs } {
+    let a = try { std.json.decode<PathArgs>(args)? } catch { _ => return "error: bad arguments, expected {\"path\"}".clone() }
+    let entries = try { std.sys.Fs.list(a.path.clone())? } catch { _ => return "error: could not list ${a.path}".clone() }
+    let out: str = ""
+    for e in entries {
+        let suffix = if e.kind is std.sys.FileKind.Dir { "/".clone() } else { "".clone() }
+        out = "${out}${e.name}${suffix}\n"
+    }
+    std.text.trim(out)
+}
+
+/// Search one file's lines for a substring; returns `path:line: text` hits.
+fn tool_search(args: str) -> str needs { std.sys.Fs } {
+    let a = try { std.json.decode<SearchArgs>(args)? } catch { _ => return "error: bad arguments, expected {\"path\",\"query\"}".clone() }
+    let text = try { std.sys.Fs.read_text(a.path.clone())? } catch { _ => return "error: could not read ${a.path}".clone() }
+    let out: str = ""
+    let n: u64 = 0
+    for line in std.text.lines(text) {
+        n = n + 1
+        if line.contains(a.query.clone()) {
+            out = "${out}${a.path}:${n}: ${line}\n"
+        }
+    }
+    if out == "" { return "no matches for ${a.query} in ${a.path}".clone() }
+    std.text.trim(out)
+}
+
+/// Fetch one URL over HTTP(S) and return status line plus a bounded body preview.
+fn tool_fetch(args: str) -> str needs { http.Client } {
+    let a = try { std.json.decode<FetchArgs>(args)? } catch { _ => return "error: bad arguments, expected {\"url\"}".clone() }
+    let request = http.ClientRequest.get(a.url.clone())
+        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+    let resp = try {
+        http.Client.execute(request)?.filter_status_ok()?
+    } catch { _ => return "error: fetch failed for ${a.url}".clone() }
+    let text = try { resp.text()? } catch { _ => return "error: could not read response body".clone() }
+    let cut = if text.len() > 2000 { text[0..2000].clone() } else { text.clone() }
+    cut
 }
 
 /// The `text` field of a tool-call argument JSON object (raw args if unparsable).
@@ -195,6 +279,11 @@ pub struct ToolSpec {
 const TOOL_ECHO: str = r#"{"type":"function","function":{"name":"echo","description":"Return the argument text unchanged.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo back."}},"required":["text"]}}}"#
 const TOOL_COUNT: str = r#"{"type":"function","function":{"name":"count","description":"Return the number of bytes in the argument text.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to measure."}},"required":["text"]}}}"#
 const TOOL_UPPER: str = r#"{"type":"function","function":{"name":"upper","description":"Return the argument text in upper case.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to upper-case."}},"required":["text"]}}}"#
+const TOOL_READ_FILE: str = r#"{"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file and return its contents.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read."}},"required":["path"]}}}"#
+const TOOL_WRITE_FILE: str = r#"{"type":"function","function":{"name":"write_file","description":"Write text to a file, replacing its contents.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path of the file to write."},"text":{"type":"string","description":"Text to write."}},"required":["path","text"]}}}"#
+const TOOL_LIST: str = r#"{"type":"function","function":{"name":"list","description":"List the entries of a directory, one name per line.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Directory path to list."}},"required":["path"]}}}"#
+const TOOL_SEARCH: str = r#"{"type":"function","function":{"name":"search","description":"Search one file's lines for a substring; return matching path:line hits.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File to search."},"query":{"type":"string","description":"Substring to look for."}},"required":["path","query"]}}}"#
+const TOOL_FETCH: str = r#"{"type":"function","function":{"name":"fetch","description":"Fetch a URL over HTTP(S) and return a body preview.","parameters":{"type":"object","properties":{"url":{"type":"string","description":"URL to fetch."}},"required":["url"]}}}"#
 
 /// Every tool trail advertises, in order.
 pub fn tool_specs() -> Vec<ToolSpec> {
@@ -202,6 +291,11 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     out.push(ToolSpec { name: "echo".clone(), schema: TOOL_ECHO.clone() })
     out.push(ToolSpec { name: "count".clone(), schema: TOOL_COUNT.clone() })
     out.push(ToolSpec { name: "upper".clone(), schema: TOOL_UPPER.clone() })
+    out.push(ToolSpec { name: "read_file".clone(), schema: TOOL_READ_FILE.clone() })
+    out.push(ToolSpec { name: "write_file".clone(), schema: TOOL_WRITE_FILE.clone() })
+    out.push(ToolSpec { name: "list".clone(), schema: TOOL_LIST.clone() })
+    out.push(ToolSpec { name: "search".clone(), schema: TOOL_SEARCH.clone() })
+    out.push(ToolSpec { name: "fetch".clone(), schema: TOOL_FETCH.clone() })
     out
 }
 
@@ -411,18 +505,18 @@ pub struct LoopResult {
 
 /// Run the agent loop: send `prompt`, execute any tool call, feed the result
 /// back, and stop when the model names no tool or `max_steps` is reached.
-pub fn run_agent(endpoint: str, model: str, prompt: str, max_steps: u64) -> LoopResult needs { http.Client } {
+pub fn run_agent(endpoint: str, model: str, prompt: str, max_steps: u64) -> LoopResult needs { std.sys.Fs, http.Client } {
     run_agent_with(endpoint, model, prompt, plain_options(max_steps))
 }
 
 /// Run the loop with a budget, guard policy and model fallback list.
-pub fn run_agent_with(endpoint: str, model: str, prompt: str, opts: AgentOptions) -> LoopResult needs { http.Client } {
+pub fn run_agent_with(endpoint: str, model: str, prompt: str, opts: AgentOptions) -> LoopResult needs { std.sys.Fs, http.Client } {
     let journal: Vec<JournalRecord> = Vec.new()
     run_loop(endpoint, model, prompt, opts, journal)
 }
 
 /// Continue a verified journal from its last step, with a new prompt.
-pub fn run_agent_resume(endpoint: str, model: str, journal: Vec<JournalRecord>, prompt: str, opts: AgentOptions) -> LoopResult needs { http.Client } {
+pub fn run_agent_resume(endpoint: str, model: str, journal: Vec<JournalRecord>, prompt: str, opts: AgentOptions) -> LoopResult needs { std.sys.Fs, http.Client } {
     let context = resume_transcript(journal)
     let transcript = if context == "" { prompt.clone() } else { "${context}\n\n${prompt}" }
     run_loop(endpoint, model, transcript, opts, journal)
@@ -430,7 +524,7 @@ pub fn run_agent_resume(endpoint: str, model: str, journal: Vec<JournalRecord>, 
 
 /// The step loop. Appends to `journal` (seeded when resuming), numbering steps
 /// from the journal's length and chaining from its last hash.
-fn run_loop(endpoint: str, model: str, transcript0: str, opts: AgentOptions, seed: Vec<JournalRecord>) -> LoopResult needs { http.Client } {
+fn run_loop(endpoint: str, model: str, transcript0: str, opts: AgentOptions, seed: Vec<JournalRecord>) -> LoopResult needs { std.sys.Fs, http.Client } {
     let transcript: str = transcript0
     let journal: Vec<JournalRecord> = seed.clone()
     let step: u64 = journal.len()
@@ -557,7 +651,7 @@ pub fn session_transcript(entries: Vec<SessionEntry>, facts: str) -> str {
 
 /// Replay a journal offline: re-run each `tool` record's tool call and report
 /// whether its result matches the recorded one. Returns problem strings.
-pub fn replay_problems(journal: Vec<JournalRecord>) -> Vec<str> {
+pub fn replay_problems(journal: Vec<JournalRecord>) -> Vec<str> needs { std.sys.Fs, http.Client } {
     let problems: Vec<str> = Vec.new()
     for r in journal {
         if r.kind == "tool" {
@@ -572,7 +666,7 @@ pub fn replay_problems(journal: Vec<JournalRecord>) -> Vec<str> {
 
 /// Run the agent loop against a fixed list of replies (no network), recording
 /// the same journal as `run_agent`. The stub twin for tests and `demo`.
-pub fn run_stub_loop(replies: Vec<ToolCallPlan>, max_steps: u64, model: str) -> LoopResult {
+pub fn run_stub_loop(replies: Vec<ToolCallPlan>, max_steps: u64, model: str) -> LoopResult needs { std.sys.Fs, http.Client } {
     let journal: Vec<JournalRecord> = Vec.new()
     let step: u64 = 0
     let final: str = ""
@@ -595,7 +689,7 @@ pub fn run_stub_loop(replies: Vec<ToolCallPlan>, max_steps: u64, model: str) -> 
 /// The stub loop with a token budget: each scripted reply's arguments are
 /// tokenized and counted; once the cap would be crossed the loop stops with a
 /// `budget_exceeded` record instead of taking another step.
-pub fn run_stub_budget(replies: Vec<ToolCallPlan>, max_steps: u64, model: str, budget: u64, vocab: blood_tokenizer.Vocab) -> LoopResult {
+pub fn run_stub_budget(replies: Vec<ToolCallPlan>, max_steps: u64, model: str, budget: u64, vocab: blood_tokenizer.Vocab) -> LoopResult needs { std.sys.Fs, http.Client } {
     let journal: Vec<JournalRecord> = Vec.new()
     let step: u64 = 0
     let final: str = ""
@@ -630,9 +724,11 @@ pub struct ToolCallPlan {
 }
 
 test "the tool dispatcher handles echo, count and upper" {
-    assert run_tool("echo", r#"{"text":"hi"}"#) == "hi"
-    assert run_tool("count", r#"{"text":"hello"}"#) == "5"
-    assert run_tool("upper", r#"{"text":"abc"}"#) == "ABC"
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        assert run_tool("echo", r#"{"text":"hi"}"#) == "hi"
+        assert run_tool("count", r#"{"text":"hello"}"#) == "5"
+        assert run_tool("upper", r#"{"text":"abc"}"#) == "ABC"
+    }
 }
 
 test "a journal records a hash chain that verifies" {
@@ -665,29 +761,33 @@ test "journal text round-trips" {
 }
 
 test "the stub loop journals a tool step then a final answer" {
-    let replies: Vec<ToolCallPlan> = Vec.new()
-    replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hi"}"# })
-    replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
-    let res = run_stub_loop(replies, 4, "stub")
-    assert res.content == "done"
-    assert res.journal.len() == 2
-    assert res.journal[0].kind == "tool"
-    assert res.journal[1].kind == "final"
-    assert verify_chain(res.journal).len() == 0
-    assert replay_problems(res.journal).len() == 0
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let replies: Vec<ToolCallPlan> = Vec.new()
+        replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hi"}"# })
+        replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
+        let res = run_stub_loop(replies, 4, "stub")
+        assert res.content == "done"
+        assert res.journal.len() == 2
+        assert res.journal[0].kind == "tool"
+        assert res.journal[1].kind == "final"
+        assert verify_chain(res.journal).len() == 0
+        assert replay_problems(res.journal).len() == 0
+    }
 }
 
 test "the loop stops at max_steps" {
-    let replies: Vec<ToolCallPlan> = Vec.new()
-    replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hi"}"# })
-    replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
-    let res = run_stub_loop(replies, 1, "stub")
-    assert res.journal.len() == 1
-    assert res.content == ""
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let replies: Vec<ToolCallPlan> = Vec.new()
+        replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hi"}"# })
+        replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
+        let res = run_stub_loop(replies, 1, "stub")
+        assert res.journal.len() == 1
+        assert res.content == ""
+    }
 }
 
 test "the agent loop parses a tool call from the chat endpoint" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"count","arguments":"{\"text\":\"hello\"}"}}]},"finish_reason":"tool_calls"}]}"#)
         let reply = chat_request("https://ollama.test/v1/chat/completions", "stub", "count hello")?
         assert reply.choices.len() == 1
@@ -698,7 +798,7 @@ test "the agent loop parses a tool call from the chat endpoint" {
 }
 
 test "the agent loop returns a final answer with no tool call" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"The count is 5."},"finish_reason":"stop"}]}"#)
         let res = run_agent("https://ollama.test/v1/chat/completions", "stub", "count hello", 4)
         assert res.content == "The count is 5."
@@ -802,7 +902,7 @@ const CONSOLE_JS: str = r#"
 /// One console page (self-contained HTML) for a journal: the chain verdict,
 /// a filterable step timeline, keyboard navigation and the pinned schema hash
 /// of every approval. Pure string building plus one small inline script.
-pub fn console_html(journal: Vec<JournalRecord>, source: str) -> str {
+pub fn console_html(journal: Vec<JournalRecord>, source: str) -> str needs { std.sys.Fs, http.Client } {
     let problems = verify_chain(journal)
     let replayed = replay_problems(journal)
     let ok = problems.len() == 0 && replayed.len() == 0
@@ -852,25 +952,29 @@ pub fn console_html(journal: Vec<JournalRecord>, source: str) -> str {
 }
 
 test "the console page renders every record and the verified badge" {
-    let journal: Vec<JournalRecord> = Vec.new()
-    push_record(mut journal, 0, "tool", "stub", "count", r#"{"text":"hello"}"#, "5")
-    push_record(mut journal, 1, "final", "stub", "", "", "The count is 5.")
-    let html = console_html(journal, "run.jsonl")
-    assert html.contains("verified")
-    assert html.contains("count")
-    assert html.contains("The count is 5.")
-    assert html.contains("run.jsonl")
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let journal: Vec<JournalRecord> = Vec.new()
+        push_record(mut journal, 0, "tool", "stub", "count", r#"{"text":"hello"}"#, "5")
+        push_record(mut journal, 1, "final", "stub", "", "", "The count is 5.")
+        let html = console_html(journal, "run.jsonl")
+        assert html.contains("verified")
+        assert html.contains("count")
+        assert html.contains("The count is 5.")
+        assert html.contains("run.jsonl")
+    }
 }
 
 test "the console page escapes record text and flags a broken chain" {
-    let journal: Vec<JournalRecord> = Vec.new()
-    push_record(mut journal, 0, "final", "stub", "", "", "<script>alert(1)</script>")
-    let bad: Vec<JournalRecord> = Vec.new()
-    bad.push(JournalRecord { step: 0, kind: "final", model: "stub", tool: "", args: "", result: "<script>alert(1)</script>", prev: "genesis", hash: "not-the-hash", tokens: 0, schema_hash: "" })
-    let html = console_html(bad, "bad.jsonl")
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let journal: Vec<JournalRecord> = Vec.new()
+        push_record(mut journal, 0, "final", "stub", "", "", "<script>alert(1)</script>")
+        let bad: Vec<JournalRecord> = Vec.new()
+        bad.push(JournalRecord { step: 0, kind: "final", model: "stub", tool: "", args: "", result: "<script>alert(1)</script>", prev: "genesis", hash: "not-the-hash", tokens: 0, schema_hash: "" })
+        let html = console_html(bad, "bad.jsonl")
     assert html.contains("chain broken")
     assert html.contains("&lt;script&gt;")
     assert !html.contains("<script>alert(1)</script>")
+    }
 }
 
 test "the request body carries the model and the tool schemas" {
@@ -901,7 +1005,7 @@ test "the policy file round-trips a grant per tool" {
 }
 
 test "a guarded loop journals an allowed approval carrying the schema hash" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"count","arguments":"{\"text\":\"hello\"}"}}]},"finish_reason":"tool_calls"}]}"#)
         let opts = plain_options(1)
         opts.guarded = true
@@ -918,7 +1022,7 @@ test "a guarded loop journals an allowed approval carrying the schema hash" {
 }
 
 test "a guarded loop denies a tool that is not in the policy" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"count","arguments":"{\"text\":\"hello\"}"}}]},"finish_reason":"tool_calls"}]}"#)
         let policy: Vec<Grant> = Vec.new()
         let opts = plain_options(1)
@@ -933,17 +1037,19 @@ test "a guarded loop denies a tool that is not in the policy" {
 }
 
 test "a budget stop writes budget_exceeded instead of another step" {
-    let replies: Vec<ToolCallPlan> = Vec.new()
-    replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hello"}"# })
-    replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hello"}"# })
-    replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
-    let res = run_stub_budget(replies, 8, "stub", 20, blood_tokenizer.empty_vocab())
-    assert res.journal.len() == 2
-    assert res.journal[0].kind == "tool"
-    assert res.journal[0].tokens == 16
-    assert res.journal[1].kind == "budget_exceeded"
-    assert res.content == ""
-    assert verify_chain(res.journal).len() == 0
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let replies: Vec<ToolCallPlan> = Vec.new()
+        replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hello"}"# })
+        replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hello"}"# })
+        replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
+        let res = run_stub_budget(replies, 8, "stub", 20, blood_tokenizer.empty_vocab())
+        assert res.journal.len() == 2
+        assert res.journal[0].kind == "tool"
+        assert res.journal[0].tokens == 16
+        assert res.journal[1].kind == "budget_exceeded"
+        assert res.content == ""
+        assert verify_chain(res.journal).len() == 0
+    }
 }
 
 test "a session trims to the last entries and injects facts" {
@@ -965,11 +1071,76 @@ test "a session trims to the last entries and injects facts" {
 }
 
 test "resume transcript carries earlier tool results and the answer" {
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let replies: Vec<ToolCallPlan> = Vec.new()
+        replies.push(ToolCallPlan { content: "", tool: "count", args: r#"{"text":"hello"}"# })
+        replies.push(ToolCallPlan { content: "It is 5.", tool: "", args: "" })
+        let res = run_stub_loop(replies, 4, "stub")
+        let t = resume_transcript(res.journal)
+        assert t.contains("The tool count returned: 5")
+        assert t.contains("Your earlier answer: It is 5.")
+    }
+}
+
+test "read_file, write_file, list and search operate on a directory" {
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let file = "/tmp/trail-tools-test-note.txt"
+        let receipt = run_tool("write_file", r#"{"path":"/tmp/trail-tools-test-note.txt","text":"alpha\nbeta\ngamma"}"#)
+        assert receipt.contains("wrote")
+        let read = run_tool("read_file", r#"{"path":"/tmp/trail-tools-test-note.txt"}"#)
+        assert read == "alpha\nbeta\ngamma"
+        let found = run_tool("search", r#"{"path":"/tmp/trail-tools-test-note.txt","query":"beta"}"#)
+        assert found.contains(":2: beta")
+        let listed = run_tool("list", r#"{"path":"/tmp"}"#)
+        assert listed.contains("trail-tools-test-note.txt")
+        let _ = try { std.sys.Fs.remove(file)? } catch { _ => () }
+    }
+}
+
+test "tool specs advertise the five new tools" {
+    let names: Vec<str> = Vec.new()
+    for t in tool_specs() { names.push(t.name.clone()) }
+    assert names.contains("read_file")
+    assert names.contains("write_file")
+    assert names.contains("list")
+    assert names.contains("search")
+    assert names.contains("fetch")
+    assert schema_hash("read_file") != schema_hash("echo")
+}
+
+/// Outcome of one child agent run: its answer and its own journal's final hash.
+pub struct SubagentOutcome {
+    content: str
+    child_hash: str
+    child: Vec<JournalRecord>
+}
+
+/// Run a child agent loop in a journal of its own and return its final hash.
+pub fn run_subagent(endpoint: str, model: str, prompt: str, max_steps: u64) -> SubagentOutcome needs { std.sys.Fs, http.Client } {
+    let res = run_agent(endpoint, model, prompt, max_steps)
+    let h: str = if res.journal.len() > 0 { res.journal[res.journal.len() - 1].hash.clone() } else { "".clone() }
+    SubagentOutcome { content: res.content.clone(), child_hash: h, child: res.journal.clone() }
+}
+
+/// Chain a `subagent` record into the parent journal: its result is the
+/// child's final hash, so the parent proves which child run it delegated to.
+pub fn push_subagent(mut journal: Vec<JournalRecord>, step: u64, model: str, prompt: str, out: SubagentOutcome) {
+    push_record(mut journal, step, "subagent", model, "subagent", prompt, out.child_hash.clone())
+}
+
+test "a subagent record carries the child's final hash and chains" {
     let replies: Vec<ToolCallPlan> = Vec.new()
-    replies.push(ToolCallPlan { content: "", tool: "count", args: r#"{"text":"hello"}"# })
-    replies.push(ToolCallPlan { content: "It is 5.", tool: "", args: "" })
-    let res = run_stub_loop(replies, 4, "stub")
-    let t = resume_transcript(res.journal)
-    assert t.contains("The tool count returned: 5")
-    assert t.contains("Your earlier answer: It is 5.")
+    replies.push(ToolCallPlan { content: "child answer", tool: "", args: "" })
+    provide { std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let res = run_stub_loop(replies, 2, "stub")
+        let child_hash = res.journal[res.journal.len() - 1].hash.clone()
+        let parent: Vec<JournalRecord> = Vec.new()
+        push_record(mut parent, 0, "final", "stub", "", "", "parent")
+        push_subagent(mut parent, 1, "stub", "delegate: do the thing", SubagentOutcome { content: res.content.clone(), child_hash: child_hash.clone(), child: res.journal.clone() })
+        assert parent.len() == 2
+        assert parent[1].kind == "subagent"
+        assert parent[1].result == child_hash
+        assert parent[1].prev == parent[0].hash
+        assert verify_chain(parent).len() == 0
+    }
 }

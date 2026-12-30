@@ -23,7 +23,7 @@ calls without a model.
 
 ## What it does
 
-- **The loop** — `run_agent` / `run_agent_with`: tool calls run locally (`echo`, `count`, `upper`),
+- **The loop** — `run_agent` / `run_agent_with`: tool calls run locally (`echo`, `count`, `upper`, `read_file`, `write_file`, `list`, `search`, `fetch`),
   results are fed back until the model answers with no tool.
 - **The journal** — every step is a `JournalRecord` whose `hash` is BLAKE3 of `prev + record
   body`; the next record's `prev` is that hash. `verify_chain` recomputes it all; `replay_problems`
@@ -67,6 +67,7 @@ trail guard MODEL PROMPT POLICY [ENDPOINT] [JOURNAL]
 trail budget MODEL PROMPT MAX_TOKENS [ENDPOINT] [JOURNAL] [VOCAB]
 trail session SESSIONFILE PROMPT [ENDPOINT] [MODEL]
 trail resume JOURNAL PROMPT [ENDPOINT] [MODEL]
+trail spawn MODEL PROMPT [ENDPOINT] [JOURNAL]
 trail verify FILE
 trail replay FILE
 trail console JOURNAL.jsonl [OUT.html]

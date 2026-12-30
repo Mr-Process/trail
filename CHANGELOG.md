@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-30
+
+### Added
+
+- Trail tools (BP25/BH8): `read_file`, `write_file`, `list`, `search`, `fetch` — alongside `echo`, `count`, `upper`. Each has a schema pinned by `schema_hash` so the approval policy covers them too.
+- Subagents (BP23/BH6): `run_subagent` runs a child agent loop in its own journal and returns the child's final hash; `push_subagent` chains a `subagent` record into the parent journal carrying that hash. CLI: `trail spawn MODEL PROMPT [ENDPOINT] [JOURNAL]`.
+- Tests: 27 passed / 0 failed.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

@@ -41,7 +41,7 @@ fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     fallback.clone()
 }
 
-fn run_demo() needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn run_demo() needs { std.sys.Stdio, std.sys.Fs, http.Client } fails { std.sys.IoError } {
     let replies: Vec<blood_agent_journal.ToolCallPlan> = Vec.new()
     replies.push(blood_agent_journal.ToolCallPlan { content: "", tool: "count", args: r#"{"text":"hello"}"# })
     replies.push(blood_agent_journal.ToolCallPlan { content: "The count is 5.", tool: "", args: "" })
@@ -52,7 +52,7 @@ fn run_demo() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("verify: ${problems.len()} problems")?
 }
 
-fn run_verify(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+fn run_verify(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
     let journal = blood_agent_journal.parse_journal(text)?
     let problems = blood_agent_journal.verify_chain(journal)
@@ -84,7 +84,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let args = std.os.args()
         if args.len() < 1 {
-            write_line("usage: trail chat MODEL PROMPT [ENDPOINT] [JOURNAL] | verify FILE | replay FILE | console FILE [OUT] | schema | policy | guard MODEL PROMPT POLICY [ENDPOINT] [JOURNAL] | budget MODEL PROMPT MAX_TOKENS [ENDPOINT] [JOURNAL] | session FILE PROMPT [ENDPOINT] [MODEL] | resume JOURNAL PROMPT [ENDPOINT] [MODEL] | demo")?
+            write_line("usage: trail chat MODEL PROMPT [ENDPOINT] [JOURNAL] | spawn MODEL PROMPT [ENDPOINT] [JOURNAL] | verify FILE | replay FILE | console FILE [OUT] | schema | policy | guard MODEL PROMPT POLICY [ENDPOINT] [JOURNAL] | budget MODEL PROMPT MAX_TOKENS [ENDPOINT] [JOURNAL] | session FILE PROMPT [ENDPOINT] [MODEL] | resume JOURNAL PROMPT [ENDPOINT] [MODEL] | demo")?
             return
         }
         let cmd = args[0].clone()
@@ -123,6 +123,26 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
                 write_line("console: ${args[2]} (${journal.len()} records)")?
             } else {
                 write_line(html)?
+            }
+            return
+        }
+        if cmd == "spawn" {
+            if args.len() < 3 {
+                write_line("usage: trail spawn MODEL PROMPT [ENDPOINT] [JOURNAL]")?
+                return
+            }
+            let model = args[1].clone()
+            let prompt = args[2].clone()
+            let endpoint = if args.len() > 3 { args[3].clone() } else { env_or("TRAIL_ENDPOINT", DEFAULT_ENDPOINT.clone()) }
+            let journal_path = if args.len() > 4 { args[4].clone() } else { "".clone() }
+            let out = blood_agent_journal.run_subagent(endpoint, model, prompt, 6)
+            write_line(out.content)?
+            write_line("child hash: ${out.child_hash}  child records: ${out.child.len()}")?
+            if journal_path != "" {
+                let parent: Vec<blood_agent_journal.JournalRecord> = Vec.new()
+                blood_agent_journal.push_subagent(mut parent, 0, model, prompt, out)
+                write_journal(journal_path, parent)
+                write_line("journal: ${journal_path} (${parent.len()} records)")?
             }
             return
         }
