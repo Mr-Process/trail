@@ -4,7 +4,7 @@
 
 <img src="docs/banner.svg" alt="trail — a hash-chained agent loop journal in Blood." width="100%">
 
-[![version](https://img.shields.io/badge/version-0.3.0-2dd4bf?style=flat-square)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.4.0-2dd4bf?style=flat-square)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-2dd4bf?style=flat-square)](LICENSE)
 [![language](https://img.shields.io/badge/language-Blood-2dd4bf?style=flat-square)](https://github.com/anomalyco/blood)
 [![tests](https://img.shields.io/badge/tests-24%20passed-2ea043?style=flat-square)](#tests)
