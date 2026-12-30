@@ -447,6 +447,9 @@ pub struct AgentOptions {
     guarded: bool
     policy: Vec<Grant>
     fallbacks: Vec<str>
+    /// When set, the journal is rewritten after every step so a watcher sees
+    /// each record as it is chained, not only when the loop ends.
+    journal_path: str
 }
 
 /// Options for a plain run: no budget, no guard, no fallback.
@@ -460,6 +463,16 @@ pub fn plain_options(max_steps: u64) -> AgentOptions {
         guarded: false
         policy: policy
         fallbacks: fallbacks
+        journal_path: ""
+    }
+}
+
+/// Flush the journal so far to disk, so an observer can read steps live.
+fn flush_journal(path: str, journal: Vec<JournalRecord>) needs { std.sys.Fs } {
+    if path != "" {
+        let text = journal_text(journal)
+        let bytes: [u8] = text
+        std.sys.Fs.write_atomic(path, bytes) ?? ()
     }
 }
 
@@ -536,12 +549,14 @@ fn run_loop(endpoint: str, model: str, transcript0: str, opts: AgentOptions, see
         let step_tokens = count_tokens(opts.vocab, transcript)
         if opts.budget > 0 && used + step_tokens > opts.budget {
             push_record_ext(mut journal, step, "budget_exceeded", model, "", "", "budget exceeded: ${used + step_tokens} > ${opts.budget} tokens", step_tokens, "")
+            flush_journal(opts.journal_path, journal)
             done = true
             break
         }
         let outcome = chat_with_fallback(endpoint, models, transcript)
         if !outcome.ok {
             push_record_ext(mut journal, step, "error", model, "", "", outcome.error, step_tokens, "")
+            flush_journal(opts.journal_path, journal)
             done = true
             break
         }
@@ -550,6 +565,7 @@ fn run_loop(endpoint: str, model: str, transcript0: str, opts: AgentOptions, see
         let reply = outcome.reply
         if reply.choices.len() == 0 {
             push_record_ext(mut journal, step, "model", chosen, "", "", "(empty reply)", step_tokens, "")
+            flush_journal(opts.journal_path, journal)
             done = true
             break
         }
@@ -557,6 +573,7 @@ fn run_loop(endpoint: str, model: str, transcript0: str, opts: AgentOptions, see
         if msg.tool_calls.len() == 0 {
             final = msg.content.clone()
             push_record_ext(mut journal, step, "final", chosen, "", "", final.clone(), step_tokens, "")
+            flush_journal(opts.journal_path, journal)
             done = true
         } else {
             let call = msg.tool_calls[0]
@@ -567,14 +584,17 @@ fn run_loop(endpoint: str, model: str, transcript0: str, opts: AgentOptions, see
                 let sha = schema_hash(name)
                 if decision != "" {
                     push_record_ext(mut journal, step, "approval", chosen, name, args, "denied: ${decision}", 0, sha)
+                    flush_journal(opts.journal_path, journal)
                     transcript = "${transcript}\n\nThe tool ${name} was denied: ${decision}. Do not retry it; answer without it."
                     step = step + 1
                     continue
                 }
                 push_record_ext(mut journal, step, "approval", chosen, name, args.clone(), "allowed", 0, sha)
+                flush_journal(opts.journal_path, journal)
             }
             let out = run_tool(name, args.clone())
             push_record_ext(mut journal, step, "tool", chosen, name, args, out.clone(), step_tokens, "")
+            flush_journal(opts.journal_path, journal)
             transcript = "${transcript}\n\nThe tool ${name} returned: ${out}\nNow answer the user."
             step = step + 1
         }

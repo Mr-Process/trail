@@ -40,6 +40,8 @@ calls without a model.
   context trimming, and a facts file injected into the prompt.
 - **Resume** (`resume`) — continue a verified journal from its last step; a broken chain is
   refused.
+- **Live journal** — `chat`, `guard`, and `budget` rewrite the journal file after every step, so a
+  watcher sees each record as it is chained.
 - **Model fallback** — `chat model1,model2,...` tries each model in order; the model that
   answered is recorded on every step.
 - **Console** — one self-contained HTML page: filterable step timeline, keyboard navigation
