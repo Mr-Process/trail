@@ -79,6 +79,16 @@ content: The count is 5.
 verify: 0 problems
 ```
 
+## Console
+
+`console` renders a journal as one self-contained HTML page: the chain verdict, a card per
+step with the tool call and its result, and the replay verdict. No server, no JavaScript.
+
+```sh
+$ ./blood_agent_journal_cli console run-journal.jsonl docs/console.html
+console: docs/console.html (2 records)
+```
+
 ## Tests
 
 Run on 2026-12-30 with Blood 0.0.26 on macOS arm64:
@@ -88,7 +98,7 @@ $ blood check
 ok: check
 
 $ blood test
-ok listed=0 picked=9 executed=8 passed=9 failed=0 skipped=0 refused=0 cached=1
+ok listed=0 picked=11 executed=9 passed=11 failed=0 skipped=0 refused=0 cached=2
 ```
 
 The suite covers tool dispatch, hash-chain verification and tamper detection, JSONL round trip,

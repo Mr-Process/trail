@@ -57,6 +57,23 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.M
             run_verify(args[1])?
             return
         }
+        if cmd == "console" {
+            if args.len() < 2 {
+                write_line("usage: blood-agent-journal console JOURNAL.jsonl [OUT.html]")?
+                return
+            }
+            let text = std.sys.Fs.read_text(args[1])?
+            let journal = blood_agent_journal.parse_journal(text)?
+            let html = blood_agent_journal.console_html(journal, args[1])
+            if args.len() > 2 {
+                let bytes: [u8] = html
+                std.sys.Fs.write_atomic(args[2], bytes)?
+                write_line("console: ${args[2]} (${journal.len()} records)")?
+            } else {
+                write_line(html)?
+            }
+            return
+        }
         if cmd == "chat" {
             if args.len() < 3 {
                 write_line("usage: blood-agent-journal chat MODEL PROMPT [ENDPOINT] [JOURNAL]")?
