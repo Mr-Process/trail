@@ -1,0 +1,13 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+/// `blood-agent-journal`: an agent loop against an OpenAI-compatible chat
+/// endpoint with tool calls and a hash-chained JSONL journal.
+Package {
+    name: "blood_agent_journal"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "blood_blast", source: .Git { url: "https://github.com/Mr-Process/blast.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

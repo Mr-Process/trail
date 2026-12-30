@@ -1,0 +1,294 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+/// `blast` tokenizer: a byte-level BPE that trains from a corpus, encodes text to
+/// token ids and decodes ids back to the original bytes.
+///
+/// Every token is named by its byte composition: byte token `b7` is the single byte
+/// 0x07, and a merged token is the concatenation of its two parents' names
+/// (`b104b101` is "he"). Token ids are positions in `Vocab.tokens`; the 256 byte
+/// tokens come first, then merges in training order.
+namespace blood_tokenizer
+
+/// A byte-level BPE vocabulary. `merge_a[i] + merge_b[i]` is the token created by
+/// merge `i`, whose id is `256 + i`.
+@derive(std.Json)
+pub struct Vocab {
+    version: u64
+    tokens: Vec<str>
+    merge_a: Vec<str>
+    merge_b: Vec<str>
+}
+
+/// The name of the token holding the single byte `b`.
+pub fn byte_token(b: u8) -> str {
+    "b${b}"
+}
+
+/// The bytes a token stands for, by parsing its `b<digits>` composition.
+pub fn token_bytes(tok: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n = tok.len()
+    let i: u64 = 0
+    while i < n {
+        // Skip the 'b'.
+        i = i + 1
+        let v: u64 = 0
+        let digits: u64 = 0
+        while i < n {
+            let d = std.text.byte(tok, i)
+            if d >= 48 && d <= 57 {
+                v = v * 10 + (d - 48).to_u64()
+                i = i + 1
+                digits = digits + 1
+            } else {
+                break
+            }
+        }
+        if digits > 0 {
+            out.push(v.to_u8())
+        }
+    }
+    out
+}
+
+/// A vocabulary with the 256 byte tokens and no merges.
+pub fn empty_vocab() -> Vocab {
+    let toks: Vec<str> = Vec.new()
+    let b: u64 = 0
+    while b < 256 {
+        toks.push(byte_token(b.to_u8()))
+        b = b + 1
+    }
+    let empty: Vec<str> = Vec.new()
+    Vocab { version: 1, tokens: toks, merge_a: empty.clone(), merge_b: empty }
+}
+
+fn pair_key(a: str, b: str) -> str {
+    "${a}+${b}"
+}
+
+fn plus_pos(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if std.text.byte(s, i) == 43u8 { return i }
+        i = i + 1
+    }
+    s.len()
+}
+
+/// Encode `text` into token ids using the merges in `vocab`, in merge-rank order.
+/// Merges not present in the text are skipped; unknown ids cannot occur because the
+/// byte tokens always exist.
+pub fn encode(vocab: Vocab, text: str) -> Vec<u64> {
+    let bytes: [u8] = text
+    let syms: Vec<str> = Vec.new()
+    for b in bytes {
+        syms.push(byte_token(b))
+    }
+    let rank: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < vocab.merge_a.len() {
+        rank.insert(pair_key(vocab.merge_a[i], vocab.merge_b[i]), i)
+        i = i + 1
+    }
+    let changed = true
+    while changed && syms.len() > 1 {
+        changed = false
+        let best_rank: u64 = 0
+        let best_key: str = "".clone()
+        let found = false
+        let j: u64 = 0
+        while j + 1 < syms.len() {
+            let key = pair_key(syms[j], syms[j + 1])
+            if rank.lookup(key) is .Some(r) {
+                if !found || r < best_rank {
+                    best_rank = r
+                    best_key = key
+                    found = true
+                }
+            }
+            j = j + 1
+        }
+        if !found { break }
+        let merged: Vec<str> = Vec.new()
+        let k: u64 = 0
+        while k < syms.len() {
+            if k + 1 < syms.len() && pair_key(syms[k], syms[k + 1]) == best_key {
+                merged.push("${syms[k]}${syms[k + 1]}")
+                k = k + 2
+            } else {
+                merged.push(syms[k].clone())
+                k = k + 1
+            }
+        }
+        syms = merged
+        changed = true
+    }
+    let ids: Map<str, u64> = Map.new()
+    let t: u64 = 0
+    while t < vocab.tokens.len() {
+        ids.insert(vocab.tokens[t].clone(), t)
+        t = t + 1
+    }
+    let out: Vec<u64> = Vec.new()
+    for s in syms {
+        out.push(ids.lookup(s) ?? 0u64)
+    }
+    out
+}
+
+/// Decode token ids back to the original UTF-8 text. Fails `std.Malformed` when the
+/// id sequence is not valid UTF-8 or names a token the vocabulary lacks.
+pub fn decode(vocab: Vocab, ids: Vec<u64>) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        if id >= vocab.tokens.len() {
+            fail std.Malformed { at: id }
+        }
+        for b in token_bytes(vocab.tokens[id]) {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of())?
+}
+
+/// Train a byte-level BPE vocabulary from `text`: start from the 256 byte tokens,
+/// then repeatedly merge the most frequent adjacent pair until `vocab_size` tokens
+/// exist or no pair occurs twice. Ties go to the lexicographically smallest pair, so
+/// the result is deterministic.
+pub fn train(text: str, vocab_size: u64) -> Vocab {
+    let vocab = empty_vocab()
+    let bytes: [u8] = text
+    let syms: Vec<str> = Vec.new()
+    for b in bytes {
+        syms.push(byte_token(b))
+    }
+    let seq: Vec<Vec<str>> = Vec.new()
+    seq.push(syms)
+    let target = if vocab_size < 256 { 256u64 } else { vocab_size }
+    while vocab.tokens.len() < target {
+        let counts: Map<str, u64> = Map.new()
+        for s in seq {
+            let i: u64 = 0
+            while i + 1 < s.len() {
+                let key = pair_key(s[i], s[i + 1])
+                let c = counts.lookup(key) ?? 0u64
+                counts.insert(key, c + 1)
+                i = i + 1
+            }
+        }
+        if counts.len() == 0 { break }
+        let best_key: str = "".clone()
+        let best_count: u64 = 0
+        let found = false
+        for k in counts.keys() {
+            let c = counts.lookup(k) ?? 0u64
+            if c >= 2 && (!found || c > best_count || (c == best_count && k < best_key)) {
+                best_key = k.clone()
+                best_count = c
+                found = true
+            }
+        }
+        if !found { break }
+        // Split "a+b" back into the two parent names at the separator.
+        let sep = plus_pos(best_key)
+        let a = best_key[0..sep].clone()
+        let b = best_key[sep + 1..best_key.len()].clone()
+        vocab.merge_a.push(a.clone())
+        vocab.merge_b.push(b.clone())
+        vocab.tokens.push("${a}${b}")
+        let next: Vec<Vec<str>> = Vec.new()
+        for s in seq {
+            let merged: Vec<str> = Vec.new()
+            let i: u64 = 0
+            while i < s.len() {
+                if i + 1 < s.len() && s[i] == a && s[i + 1] == b {
+                    merged.push("${a}${b}")
+                    i = i + 2
+                } else {
+                    merged.push(s[i].clone())
+                    i = i + 1
+                }
+            }
+            next.push(merged)
+        }
+        seq = next
+    }
+    vocab
+}
+
+/// The vocabulary as one line of JSON.
+pub fn vocab_json(v: Vocab) -> str {
+    std.json.encode(v)
+}
+
+/// Parse a vocabulary file written by [[vocab_json]].
+pub fn parse_vocab(text: str) -> Vocab fails { std.json.Bad } {
+    std.json.decode<Vocab>(text)?
+}
+
+/// Number of tokens an unmerged byte sequence would use: its byte length.
+pub fn byte_len(text: str) -> u64 {
+    text.len()
+}
+
+test "byte token names round-trip through token_bytes" {
+    let tb = token_bytes("b0")
+    assert tb.len() == 1
+    assert tb[0] == 0u8
+    let tt = token_bytes("b104b101")
+    assert tt.len() == 2
+    assert tt[0] == 104u8 && tt[1] == 101u8
+    assert token_bytes(byte_token(255))[0] == 255u8
+}
+
+test "encode then decode is the identity for ASCII and UTF-8" {
+    let v = empty_vocab()
+    assert v.tokens.len() == 256
+    for s in ["hello, world!", "héllo 🐇", "a\nb\tc", ""] {
+        let ids = encode(v, s)
+        assert ids.len() == s.len()
+        let back = decode(v, ids)?
+        assert back == s
+    }
+}
+
+test "training finds the repeated pair and shortens the encoding" {
+    let v = train("abababababab", 257)
+    assert v.tokens.len() == 257
+    assert v.merge_a.len() == 1
+    assert v.merge_a[0] == "b97" && v.merge_b[0] == "b98"
+    assert v.tokens[256] == "b97b98"
+    let ids = encode(v, "ababab")
+    assert ids.len() == 3
+    assert ids[0] == 256
+    assert decode(v, ids)? == "ababab"
+}
+
+test "a trained vocabulary encodes a repeated phrase with fewer tokens than bytes" {
+    let text = "the cat sat on the mat; the cat sat on the hat; the cat sat on the mat."
+    let v = train(text, 260)
+    assert v.tokens.len() > 256
+    let ids = encode(v, text)
+    assert ids.len() < text.len()
+    assert decode(v, ids)? == text
+}
+
+test "vocabulary JSON round-trips" {
+    let v = train("hello hello hello", 258)
+    let json = vocab_json(v)
+    let v2 = parse_vocab(json)?
+    assert v2.tokens.len() == v.tokens.len()
+    assert v2.merge_a.len() == v.merge_a.len()
+    let ids = encode(v2, "hello hello")
+    assert decode(v2, ids)? == "hello hello"
+}
+
+test "decode refuses an unknown id" {
+    let v = empty_vocab()
+    let ids: Vec<u64> = Vec.new()
+    ids.push(300)
+    let bad = try { decode(v, ids)? } catch { _ => "refused" }
+    assert bad == "refused"
+}

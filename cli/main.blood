@@ -1,7 +1,8 @@
 // Copyright (c) 2026 NovaTerra Ventures LLC
 // SPDX-License-Identifier: MIT
 
-/// `blood-agent-journal` CLI: chat loop, verify, replay, demo.
+/// `trail` CLI: chat loop, verify, replay, console, schema, guard, budget,
+/// session memory, resume, demo.
 namespace blood_agent_journal_cli
 
 const DEFAULT_ENDPOINT: str = "http://127.0.0.1:11434/v1/chat/completions"
@@ -9,6 +10,35 @@ const DEFAULT_MODEL: str = "qwen4-35b-a3b-abliterate:32k"
 
 fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${s}\n")?
+}
+
+/// Split a comma-separated model list.
+fn split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if std.text.byte(s, i) == 44u8 {
+            out.push(std.text.trim(s[start..i].clone()))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(std.text.trim(s[start..s.len()].clone()))
+    out
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "".clone() }
+    text
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if v == "" { return fallback.clone() }
+        return v
+    }
+    fallback.clone()
 }
 
 fn run_demo() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -37,11 +67,24 @@ fn run_verify(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoE
     }
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, http.ClientError } {
+fn write_journal(path: str, journal: Vec<blood_agent_journal.JournalRecord>) needs { std.sys.Fs } {
+    if path != "" {
+        let text = blood_agent_journal.journal_text(journal)
+        let bytes: [u8] = text
+        std.sys.Fs.write_atomic(path, bytes) ?? ()
+    }
+}
+
+fn write_text(path: str, text: str) needs { std.sys.Fs } {
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(path, bytes) ?? ()
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, http.ClientError } {
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let args = std.os.args()
         if args.len() < 1 {
-            write_line("usage: blood-agent-journal chat MODEL PROMPT [ENDPOINT] [JOURNAL] | verify FILE | replay FILE | demo")?
+            write_line("usage: trail chat MODEL PROMPT [ENDPOINT] [JOURNAL] | verify FILE | replay FILE | console FILE [OUT] | schema | policy | guard MODEL PROMPT POLICY [ENDPOINT] [JOURNAL] | budget MODEL PROMPT MAX_TOKENS [ENDPOINT] [JOURNAL] | session FILE PROMPT [ENDPOINT] [MODEL] | resume JOURNAL PROMPT [ENDPOINT] [MODEL] | demo")?
             return
         }
         let cmd = args[0].clone()
@@ -49,9 +92,19 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.M
             run_demo()?
             return
         }
+        if cmd == "schema" {
+            for t in blood_agent_journal.tool_specs() {
+                write_line("${t.name} ${blood_agent_journal.schema_hash(t.name)}")?
+            }
+            return
+        }
+        if cmd == "policy" {
+            write_line(blood_agent_journal.policy_text())?
+            return
+        }
         if cmd == "verify" || cmd == "replay" {
             if args.len() < 2 {
-                write_line("usage: blood-agent-journal ${cmd} FILE")?
+                write_line("usage: trail ${cmd} FILE")?
                 return
             }
             run_verify(args[1])?
@@ -59,15 +112,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.M
         }
         if cmd == "console" {
             if args.len() < 2 {
-                write_line("usage: blood-agent-journal console JOURNAL.jsonl [OUT.html]")?
+                write_line("usage: trail console JOURNAL.jsonl [OUT.html]")?
                 return
             }
             let text = std.sys.Fs.read_text(args[1])?
             let journal = blood_agent_journal.parse_journal(text)?
             let html = blood_agent_journal.console_html(journal, args[1])
             if args.len() > 2 {
-                let bytes: [u8] = html
-                std.sys.Fs.write_atomic(args[2], bytes)?
+                write_text(args[2], html)
                 write_line("console: ${args[2]} (${journal.len()} records)")?
             } else {
                 write_line(html)?
@@ -76,21 +128,116 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.M
         }
         if cmd == "chat" {
             if args.len() < 3 {
-                write_line("usage: blood-agent-journal chat MODEL PROMPT [ENDPOINT] [JOURNAL]")?
+                write_line("usage: trail chat MODEL PROMPT [ENDPOINT] [JOURNAL]")?
                 return
             }
-            let model = args[1].clone()
+            let models = split_commas(args[1])
             let prompt = args[2].clone()
-            let endpoint = if args.len() > 3 { args[3].clone() } else { DEFAULT_ENDPOINT.clone() }
+            let endpoint = if args.len() > 3 { args[3].clone() } else { env_or("TRAIL_ENDPOINT", DEFAULT_ENDPOINT.clone()) }
             let journal_path = if args.len() > 4 { args[4].clone() } else { "".clone() }
-            let res = blood_agent_journal.run_agent(endpoint, model, prompt, 6)?
+            let opts = blood_agent_journal.plain_options(6)
+            opts.fallbacks = models.clone()
+            let model = models[0].clone()
+            let res = blood_agent_journal.run_agent_with(endpoint, model, prompt, opts)
             write_line(res.content)?
+            write_journal(journal_path, res.journal)
             if journal_path != "" {
-                let text = blood_agent_journal.journal_text(res.journal)
-                let bytes: [u8] = text
-                std.sys.Fs.write_atomic(journal_path, bytes)?
                 write_line("journal: ${journal_path} (${res.journal.len()} records)")?
             }
+            return
+        }
+        if cmd == "guard" {
+            if args.len() < 4 {
+                write_line("usage: trail guard MODEL PROMPT POLICY [ENDPOINT] [JOURNAL]")?
+                return
+            }
+            let models = split_commas(args[1])
+            let prompt = args[2].clone()
+            let policy_text = std.sys.Fs.read_text(args[3])?
+            let endpoint = if args.len() > 4 { args[4].clone() } else { env_or("TRAIL_ENDPOINT", DEFAULT_ENDPOINT.clone()) }
+            let journal_path = if args.len() > 5 { args[5].clone() } else { "".clone() }
+            let opts = blood_agent_journal.plain_options(6)
+            opts.fallbacks = models.clone()
+            opts.guarded = true
+            opts.policy = blood_agent_journal.parse_policy(policy_text)
+            let model = models[0].clone()
+            let res = blood_agent_journal.run_agent_with(endpoint, model, prompt, opts)
+            write_line(res.content)?
+            write_journal(journal_path, res.journal)
+            if journal_path != "" {
+                write_line("journal: ${journal_path} (${res.journal.len()} records)")?
+            }
+            return
+        }
+        if cmd == "budget" {
+            if args.len() < 4 {
+                write_line("usage: trail budget MODEL PROMPT MAX_TOKENS [ENDPOINT] [JOURNAL] [VOCAB]")?
+                return
+            }
+            let models = split_commas(args[1])
+            let prompt = args[2].clone()
+            let max_tokens: u64 = try { std.text.parse_u64(args[3])? } catch { _ => 8000u64 }
+            let endpoint = if args.len() > 4 { args[4].clone() } else { env_or("TRAIL_ENDPOINT", DEFAULT_ENDPOINT.clone()) }
+            let journal_path = if args.len() > 5 { args[5].clone() } else { "".clone() }
+            let opts = blood_agent_journal.plain_options(12)
+            opts.fallbacks = models.clone()
+            opts.budget = max_tokens
+            if args.len() > 6 {
+                let vocab_text = std.sys.Fs.read_text(args[6])?
+                opts.vocab = blood_agent_journal.parse_vocab_text(vocab_text)?
+            }
+            let model = models[0].clone()
+            let res = blood_agent_journal.run_agent_with(endpoint, model, prompt, opts)
+            write_line(res.content)?
+            write_journal(journal_path, res.journal)
+            let last = if res.journal.len() > 0 { res.journal[res.journal.len() - 1].kind.clone() } else { "".clone() }
+            write_line("stopped: last record ${last}")?
+            return
+        }
+        if cmd == "session" {
+            if args.len() < 3 {
+                write_line("usage: trail session FILE PROMPT [ENDPOINT] [MODEL]")?
+                return
+            }
+            let path = args[1].clone()
+            let prompt = args[2].clone()
+            let endpoint = if args.len() > 3 { args[3].clone() } else { env_or("TRAIL_ENDPOINT", DEFAULT_ENDPOINT.clone()) }
+            let model = if args.len() > 4 { args[4].clone() } else { env_or("TRAIL_MODEL", DEFAULT_MODEL.clone()) }
+            let existing = read_or_empty(path)
+            let entries = try { blood_agent_journal.parse_session(existing)? } catch { _ => Vec.new() }
+            let facts = read_or_empty("${path}.facts")
+            entries.push(blood_agent_journal.SessionEntry { role: "user".clone(), content: prompt.clone() })
+            let trimmed = blood_agent_journal.trim_session(entries, 24)
+            let transcript = blood_agent_journal.session_transcript(trimmed, facts)
+            let res = blood_agent_journal.run_agent(endpoint, model, transcript, 6)
+            write_line(res.content)?
+            entries.push(blood_agent_journal.SessionEntry { role: "assistant".clone(), content: res.content.clone() })
+            write_text(path, blood_agent_journal.session_text(blood_agent_journal.trim_session(entries, 200)))
+            write_line("session: ${path} (${entries.len()} entries)")?
+            return
+        }
+        if cmd == "resume" {
+            if args.len() < 3 {
+                write_line("usage: trail resume JOURNAL PROMPT [ENDPOINT] [MODEL]")?
+                return
+            }
+            let path = args[1].clone()
+            let prompt = args[2].clone()
+            let endpoint = if args.len() > 3 { args[3].clone() } else { env_or("TRAIL_ENDPOINT", DEFAULT_ENDPOINT.clone()) }
+            let model = if args.len() > 4 { args[4].clone() } else { env_or("TRAIL_MODEL", DEFAULT_MODEL.clone()) }
+            let text = std.sys.Fs.read_text(path)?
+            let journal = blood_agent_journal.parse_journal(text)?
+            let problems = blood_agent_journal.verify_chain(journal)
+            if problems.len() > 0 {
+                write_line("refusing to resume a broken journal: ${problems[0]}")?
+                return
+            }
+            let opts = blood_agent_journal.plain_options(8)
+            opts.fallbacks = split_commas(model.clone())
+            let res = blood_agent_journal.run_agent_resume(endpoint, model, journal.clone(), prompt, opts)
+            write_line(res.content)?
+            write_journal(path, res.journal)
+            write_line("journal: ${path} (${res.journal.len()} records)")?
             return
         }
         write_line("unknown command: ${cmd}")?

@@ -31,12 +31,23 @@ pub struct JournalRecord {
     result: str
     prev: str
     hash: str
+    /// Tokens counted for this step (0 on records written before v0.3.0).
+    @std.Json(default: true) tokens: u64
+    /// BLAKE3 of the tool definition an `approval` record granted, else "".
+    @std.Json(default: true) schema_hash: str
 }
 
 const SEP: str = "\n--\n"
 
+/// The hashed body of a record. `tokens` and `schema_hash` are folded in only
+/// when set, so journals written by trail 0.1/0.2 still verify.
 fn record_body(r: JournalRecord) -> str {
-    "${r.step}${SEP}${r.kind}${SEP}${r.model}${SEP}${r.tool}${SEP}${r.args}${SEP}${r.result}"
+    let base = "${r.step}${SEP}${r.kind}${SEP}${r.model}${SEP}${r.tool}${SEP}${r.args}${SEP}${r.result}"
+    if r.tokens == 0 && r.schema_hash == "" {
+        base
+    } else {
+        "${base}${SEP}${r.tokens}${SEP}${r.schema_hash}"
+    }
 }
 
 pub fn record_hash(prev: str, r: JournalRecord) -> str {
@@ -45,6 +56,11 @@ pub fn record_hash(prev: str, r: JournalRecord) -> str {
 
 /// Append a step to the journal, chained to the previous record's hash.
 pub fn push_record(mut journal: Vec<JournalRecord>, step: u64, kind: str, model: str, tool: str, args: str, result: str) {
+    push_record_ext(mut journal, step, kind, model, tool, args, result, 0, "")
+}
+
+/// Append a step carrying its token count and/or pinned tool schema hash.
+pub fn push_record_ext(mut journal: Vec<JournalRecord>, step: u64, kind: str, model: str, tool: str, args: str, result: str, tokens: u64, schema_hash: str) {
     let prev = if journal.len() == 0 { "genesis".clone() } else { journal[journal.len() - 1].hash.clone() }
     let body = JournalRecord {
         step: step
@@ -55,6 +71,8 @@ pub fn push_record(mut journal: Vec<JournalRecord>, step: u64, kind: str, model:
         result: result.clone()
         prev: prev.clone()
         hash: ""
+        tokens: tokens
+        schema_hash: schema_hash.clone()
     }
     let h = record_hash(prev, body)
     let rec = JournalRecord {
@@ -66,6 +84,8 @@ pub fn push_record(mut journal: Vec<JournalRecord>, step: u64, kind: str, model:
         result: body.result
         prev: body.prev
         hash: h
+        tokens: body.tokens
+        schema_hash: body.schema_hash
     }
     journal.push(rec)
 }
@@ -166,9 +186,50 @@ pub struct ChatResponse {
     choices: Vec<ChatChoice>
 }
 
+/// One advertised tool: its name and its OpenAI `function` definition JSON.
+pub struct ToolSpec {
+    name: str
+    schema: str
+}
+
+const TOOL_ECHO: str = r#"{"type":"function","function":{"name":"echo","description":"Return the argument text unchanged.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo back."}},"required":["text"]}}}"#
+const TOOL_COUNT: str = r#"{"type":"function","function":{"name":"count","description":"Return the number of bytes in the argument text.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to measure."}},"required":["text"]}}}"#
+const TOOL_UPPER: str = r#"{"type":"function","function":{"name":"upper","description":"Return the argument text in upper case.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to upper-case."}},"required":["text"]}}}"#
+
+/// Every tool trail advertises, in order.
+pub fn tool_specs() -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = Vec.new()
+    out.push(ToolSpec { name: "echo".clone(), schema: TOOL_ECHO.clone() })
+    out.push(ToolSpec { name: "count".clone(), schema: TOOL_COUNT.clone() })
+    out.push(ToolSpec { name: "upper".clone(), schema: TOOL_UPPER.clone() })
+    out
+}
+
+/// The OpenAI tool definition for one tool, or "" when the tool does not exist.
+pub fn tool_schema(name: str) -> str {
+    for t in tool_specs() {
+        if t.name == name { return t.schema.clone() }
+    }
+    "".clone()
+}
+
+/// BLAKE3 of a tool's definition. A remembered approval is pinned to this hash,
+/// so a tool whose schema changes (e.g. a widened argument set) is re-approval:
+/// the name alone is not the tool (arXiv:2612.25397).
+pub fn schema_hash(name: str) -> str {
+    blake3_hex(tool_schema(name))
+}
+
 /// The static tools advertised to the model (OpenAI tool schema).
 pub fn tools_json() -> str {
-    r#"[{"type":"function","function":{"name":"echo","description":"Return the argument text unchanged.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo back."}},"required":["text"]}}},{"type":"function","function":{"name":"count","description":"Return the number of bytes in the argument text.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to measure."}},"required":["text"]}}},{"type":"function","function":{"name":"upper","description":"Return the argument text in upper case.","parameters":{"type":"object","properties":{"text":{"type":"string","description":"Text to upper-case."}},"required":["text"]}}}]"#
+    let out: str = "["
+    let i: u64 = 0
+    for t in tool_specs() {
+        if i > 0 { out = "${out}," }
+        out = "${out}${t.schema}"
+        i = i + 1
+    }
+    "${out}]"
 }
 
 @derive(std.Json)
@@ -209,6 +270,138 @@ pub fn chat_request(endpoint: str, model: str, prompt: str) -> ChatResponse need
     std.json.decode<ChatResponse>(text)?
 }
 
+/// A tool grant remembered in a policy file: the tool's name and the BLAKE3 of
+/// the exact definition that was approved.
+pub struct Grant {
+    tool: str
+    schema_hash: str
+}
+
+/// Parse a policy file: one `tool schema_hash` per line, `#` comments, blank
+/// lines ignored. A tool absent from the policy is denied (deny-by-default).
+pub fn parse_policy(text: str) -> Vec<Grant> {
+    let out: Vec<Grant> = Vec.new()
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.len() == 0 || t.starts_with("#") { continue }
+        let sp: u64 = 0
+        let has_space = true
+        try {
+            sp = std.text.find(t, " ")?
+        } catch {
+            _ => has_space = false
+        }
+        if has_space {
+            let name = std.text.trim(t[0..sp].clone())
+            let h = std.text.trim(t[sp + 1..t.len()].clone())
+            out.push(Grant { tool: name, schema_hash: h })
+        }
+    }
+    out
+}
+
+/// The schema hash a policy remembers for `tool`, or "" when it has no grant.
+pub fn policy_lookup(policy: Vec<Grant>, tool: str) -> str {
+    for g in policy {
+        if g.tool == tool { return g.schema_hash.clone() }
+    }
+    "".clone()
+}
+
+/// The policy file text for the current tools, with each schema hash filled in.
+pub fn policy_text() -> str {
+    let out: str = ""
+    for t in tool_specs() {
+        out = "${out}${t.name} ${schema_hash(t.name)}\n"
+    }
+    out
+}
+
+/// "" when the call is approved, else the reason it is denied. A grant only
+/// matches the exact schema hash it was issued for: a tool whose definition
+/// changed (a widened argument set) fails with `drift` and needs re-approval.
+pub fn approval_decision(policy: Vec<Grant>, tool: str) -> str {
+    if tool_schema(tool) == "" {
+        return "deny: unknown tool ${tool}".clone()
+    }
+    let granted = policy_lookup(policy, tool)
+    if granted == "" {
+        return "deny: ${tool} is not in the policy".clone()
+    }
+    if granted != schema_hash(tool) {
+        return "drift: ${tool} definition changed since it was approved".clone()
+    }
+    "".clone()
+}
+
+/// Parse a BPE vocabulary file written by blast (`vocab.json`).
+pub fn parse_vocab_text(text: str) -> blood_tokenizer.Vocab fails { std.json.Bad } {
+    blood_tokenizer.parse_vocab(text)?
+}
+
+/// Count tokens in `text` with a byte-level BPE vocabulary (the empty vocab
+/// counts bytes, which is the strict upper bound).
+pub fn count_tokens(vocab: blood_tokenizer.Vocab, text: str) -> u64 {
+    blood_tokenizer.encode(vocab, text).len()
+}
+
+/// Loop settings beyond the endpoint and model.
+pub struct AgentOptions {
+    max_steps: u64
+    budget: u64
+    vocab: blood_tokenizer.Vocab
+    guarded: bool
+    policy: Vec<Grant>
+    fallbacks: Vec<str>
+}
+
+/// Options for a plain run: no budget, no guard, no fallback.
+pub fn plain_options(max_steps: u64) -> AgentOptions {
+    let policy: Vec<Grant> = Vec.new()
+    let fallbacks: Vec<str> = Vec.new()
+    AgentOptions {
+        max_steps: max_steps
+        budget: 0
+        vocab: blood_tokenizer.empty_vocab()
+        guarded: false
+        policy: policy
+        fallbacks: fallbacks
+    }
+}
+
+/// Outcome of a chat call that may try several models in order.
+pub struct ChatOutcome {
+    ok: bool
+    model: str
+    reply: ChatResponse
+    error: str
+}
+
+/// Try each model in order; the first that answers wins. A failure (HTTP
+/// error, timeout, bad JSON) falls through to the next model.
+pub fn chat_with_fallback(endpoint: str, models: Vec<str>, prompt: str) -> ChatOutcome needs { http.Client } {
+    let attempts: str = ""
+    let n: u64 = 0
+    for m in models {
+        let got = try {
+            let r = chat_request(endpoint, m.clone(), prompt)?
+            ChatOutcome { ok: true, model: m.clone(), reply: r, error: "".clone() }
+        } catch {
+            _ => ChatOutcome { ok: false, model: m.clone(), reply: ChatResponse { model: "".clone(), choices: Vec.new() }, error: "call failed".clone() }
+        }
+        if got.ok { return got }
+        if n > 0 { attempts = "${attempts}, " }
+        attempts = "${attempts}${m}"
+        n = n + 1
+    }
+    ChatOutcome {
+        ok: false
+        model: "".clone()
+        reply: ChatResponse { model: "".clone(), choices: Vec.new() }
+        error: "all models failed: ${attempts}".clone()
+    }
+}
+
 /// Result of a full agent loop.
 pub struct LoopResult {
     content: str
@@ -218,35 +411,148 @@ pub struct LoopResult {
 
 /// Run the agent loop: send `prompt`, execute any tool call, feed the result
 /// back, and stop when the model names no tool or `max_steps` is reached.
-pub fn run_agent(endpoint: str, model: str, prompt: str, max_steps: u64) -> LoopResult needs { http.Client } fails { http.ClientError, std.json.Bad } {
+pub fn run_agent(endpoint: str, model: str, prompt: str, max_steps: u64) -> LoopResult needs { http.Client } {
+    run_agent_with(endpoint, model, prompt, plain_options(max_steps))
+}
+
+/// Run the loop with a budget, guard policy and model fallback list.
+pub fn run_agent_with(endpoint: str, model: str, prompt: str, opts: AgentOptions) -> LoopResult needs { http.Client } {
     let journal: Vec<JournalRecord> = Vec.new()
-    let transcript: str = prompt.clone()
-    let step: u64 = 0
+    run_loop(endpoint, model, prompt, opts, journal)
+}
+
+/// Continue a verified journal from its last step, with a new prompt.
+pub fn run_agent_resume(endpoint: str, model: str, journal: Vec<JournalRecord>, prompt: str, opts: AgentOptions) -> LoopResult needs { http.Client } {
+    let context = resume_transcript(journal)
+    let transcript = if context == "" { prompt.clone() } else { "${context}\n\n${prompt}" }
+    run_loop(endpoint, model, transcript, opts, journal)
+}
+
+/// The step loop. Appends to `journal` (seeded when resuming), numbering steps
+/// from the journal's length and chaining from its last hash.
+fn run_loop(endpoint: str, model: str, transcript0: str, opts: AgentOptions, seed: Vec<JournalRecord>) -> LoopResult needs { http.Client } {
+    let transcript: str = transcript0
+    let journal: Vec<JournalRecord> = seed.clone()
+    let step: u64 = journal.len()
     let final: str = ""
+    let used: u64 = 0
     let done: bool = false
-    while step < max_steps && !done {
-        let reply = chat_request(endpoint, model, transcript)?
+    let models: Vec<str> = if opts.fallbacks.len() == 0 { [model.clone()] } else { opts.fallbacks }
+    while step < opts.max_steps && !done {
+        let step_tokens = count_tokens(opts.vocab, transcript)
+        if opts.budget > 0 && used + step_tokens > opts.budget {
+            push_record_ext(mut journal, step, "budget_exceeded", model, "", "", "budget exceeded: ${used + step_tokens} > ${opts.budget} tokens", step_tokens, "")
+            done = true
+            break
+        }
+        let outcome = chat_with_fallback(endpoint, models, transcript)
+        if !outcome.ok {
+            push_record_ext(mut journal, step, "error", model, "", "", outcome.error, step_tokens, "")
+            done = true
+            break
+        }
+        used = used + step_tokens
+        let chosen = outcome.model
+        let reply = outcome.reply
         if reply.choices.len() == 0 {
-            push_record(mut journal, step, "model", model, "", "", "(empty reply)")
+            push_record_ext(mut journal, step, "model", chosen, "", "", "(empty reply)", step_tokens, "")
             done = true
             break
         }
         let msg = reply.choices[0].message
         if msg.tool_calls.len() == 0 {
             final = msg.content.clone()
-            push_record(mut journal, step, "final", model, "", "", final.clone())
+            push_record_ext(mut journal, step, "final", chosen, "", "", final.clone(), step_tokens, "")
             done = true
         } else {
             let call = msg.tool_calls[0]
             let name = call.function.name.clone()
             let args = call.function.arguments.clone()
-            let out = run_tool(name, args)
-            push_record(mut journal, step, "tool", model, name, args, out.clone())
+            if opts.guarded {
+                let decision = approval_decision(opts.policy, name)
+                let sha = schema_hash(name)
+                if decision != "" {
+                    push_record_ext(mut journal, step, "approval", chosen, name, args, "denied: ${decision}", 0, sha)
+                    transcript = "${transcript}\n\nThe tool ${name} was denied: ${decision}. Do not retry it; answer without it."
+                    step = step + 1
+                    continue
+                }
+                push_record_ext(mut journal, step, "approval", chosen, name, args.clone(), "allowed", 0, sha)
+            }
+            let out = run_tool(name, args.clone())
+            push_record_ext(mut journal, step, "tool", chosen, name, args, out.clone(), step_tokens, "")
             transcript = "${transcript}\n\nThe tool ${name} returned: ${out}\nNow answer the user."
             step = step + 1
         }
     }
     LoopResult { content: final, steps: step, journal: journal }
+}
+
+/// A short transcript rebuilt from a journal, for `resume`.
+pub fn resume_transcript(journal: Vec<JournalRecord>) -> str {
+    let out: str = ""
+    for r in journal {
+        if r.kind == "tool" {
+            out = "${out}The tool ${r.tool} returned: ${r.result}\n"
+        } else if r.kind == "final" {
+            out = "${out}Your earlier answer: ${r.result}\n"
+        }
+    }
+    std.text.trim(out)
+}
+
+/// One remembered message of a session.
+@derive(std.Json)
+pub struct SessionEntry {
+    role: str
+    content: str
+}
+
+/// Parse a session JSONL file.
+pub fn parse_session(text: str) -> Vec<SessionEntry> fails { std.json.Bad } {
+    let out: Vec<SessionEntry> = Vec.new()
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.len() == 0 { continue }
+        let e = std.json.decode<SessionEntry>(t)?
+        out.push(e)
+    }
+    out
+}
+
+/// The session as JSONL text.
+pub fn session_text(entries: Vec<SessionEntry>) -> str {
+    let out: str = ""
+    for e in entries {
+        out = "${out}${std.json.encode(e)}\n"
+    }
+    out
+}
+
+/// Keep only the last `max_entries` messages (context trimming).
+pub fn trim_session(entries: Vec<SessionEntry>, max_entries: u64) -> Vec<SessionEntry> {
+    let out: Vec<SessionEntry> = Vec.new()
+    if max_entries == 0 { return out }
+    let n = entries.len()
+    let start = if n > max_entries { n - max_entries } else { 0u64 }
+    let i: u64 = start
+    while i < n {
+        out.push(entries[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+/// Turn session entries into a transcript, with a facts block prepended.
+pub fn session_transcript(entries: Vec<SessionEntry>, facts: str) -> str {
+    let out: str = ""
+    if facts != "" {
+        out = "Known facts:\n${facts}\n\n"
+    }
+    for e in entries {
+        out = "${out}${e.role}: ${e.content}\n"
+    }
+    std.text.trim(out)
 }
 
 /// Replay a journal offline: re-run each `tool` record's tool call and report
@@ -286,6 +592,36 @@ pub fn run_stub_loop(replies: Vec<ToolCallPlan>, max_steps: u64, model: str) -> 
     LoopResult { content: final, steps: step, journal: journal }
 }
 
+/// The stub loop with a token budget: each scripted reply's arguments are
+/// tokenized and counted; once the cap would be crossed the loop stops with a
+/// `budget_exceeded` record instead of taking another step.
+pub fn run_stub_budget(replies: Vec<ToolCallPlan>, max_steps: u64, model: str, budget: u64, vocab: blood_tokenizer.Vocab) -> LoopResult {
+    let journal: Vec<JournalRecord> = Vec.new()
+    let step: u64 = 0
+    let final: str = ""
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < replies.len() && step < max_steps {
+        let r = replies[i]
+        i = i + 1
+        let step_tokens = count_tokens(vocab, r.args)
+        if used + step_tokens > budget {
+            push_record_ext(mut journal, step, "budget_exceeded", model, "", "", "budget exceeded: ${used + step_tokens} > ${budget} tokens", step_tokens, "")
+            break
+        }
+        used = used + step_tokens
+        if r.tool == "" {
+            final = r.content.clone()
+            push_record_ext(mut journal, step, "final", model, "", "", final.clone(), step_tokens, "")
+            break
+        }
+        let out = run_tool(r.tool, r.args.clone())
+        push_record_ext(mut journal, step, "tool", model, r.tool, r.args, out.clone(), step_tokens, "")
+        step = step + 1
+    }
+    LoopResult { content: final, steps: step, journal: journal }
+}
+
 /// One scripted model reply for the stub loop.
 pub struct ToolCallPlan {
     content: str
@@ -314,7 +650,7 @@ test "tampering with a record breaks the chain" {
     push_record(mut journal, 0, "tool", "stub", "count", r#"{"text":"hi"}"#, "2")
     push_record(mut journal, 1, "final", "stub", "", "", "done")
     let bad: Vec<JournalRecord> = Vec.new()
-    bad.push(JournalRecord { step: 0, kind: "tool", model: "stub", tool: "count", args: r#"{"text":"hi"}"#, result: "99", prev: "genesis", hash: journal[0].hash.clone() })
+    bad.push(JournalRecord { step: 0, kind: "tool", model: "stub", tool: "count", args: r#"{"text":"hi"}"#, result: "99", prev: "genesis", hash: journal[0].hash.clone(), tokens: 0, schema_hash: "" })
     bad.push(journal[1].clone())
     assert verify_chain(bad).len() >= 1
 }
@@ -364,7 +700,7 @@ test "the agent loop parses a tool call from the chat endpoint" {
 test "the agent loop returns a final answer with no tool call" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"The count is 5."},"finish_reason":"stop"}]}"#)
-        let res = run_agent("https://ollama.test/v1/chat/completions", "stub", "count hello", 4)?
+        let res = run_agent("https://ollama.test/v1/chat/completions", "stub", "count hello", 4)
         assert res.content == "The count is 5."
         assert res.journal.len() == 1
         assert res.journal[0].kind == "final"
@@ -381,30 +717,137 @@ pub fn esc_html(s: str) -> str {
     t
 }
 
+const CONSOLE_CSS: str = r#"
+*{box-sizing:border-box}
+:root{--bg:#070f1c;--panel:#0b1a2e;--panel2:#0e2039;--line:#183454;--line2:#1e4a72;--ink:#e2f1ff;--dim:#7fa9c7;--faint:#3e6686;--accent:#38bdf8;--ok:#34d399;--bad:#f87171;--warn:#fbbf24;--violet:#a78bfa}
+html{background:var(--bg)}
+body{margin:0;background:radial-gradient(1200px 500px at 15% -10%,#10294a 0%,var(--bg) 60%);color:var(--ink);font:14px/1.6 ui-monospace,"SF Mono",Menlo,Consolas,monospace;-webkit-font-smoothing:antialiased}
+button,input{font:inherit;color:inherit}
+.bar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:14px;padding:11px 22px;background:rgba(7,15,28,.88);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.mark{color:var(--accent);font-weight:700;font-size:18px;text-decoration:none;letter-spacing:-.01em}
+.mark::before{content:"~/";color:var(--faint);font-weight:400}
+.sub{color:var(--faint);font-size:12px}
+.verdict{margin-left:auto;font-size:11.5px;padding:3px 10px;border:1px solid;border-radius:999px}
+.verdict.ok{color:var(--ok);border-color:var(--ok);background:rgba(52,211,153,.08)}
+.verdict.bad{color:var(--bad);border-color:var(--bad);background:rgba(248,113,113,.1)}
+#q{width:230px;background:var(--panel);border:1px solid var(--line);color:var(--ink);padding:6px 10px;border-radius:6px;outline:none}
+#q:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.15)}
+#q::placeholder{color:var(--faint)}
+main{max-width:960px;margin:0 auto;padding:28px 22px 70px}
+.hero{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;flex-wrap:wrap;margin-bottom:20px}
+h1{margin:0;font-size:30px;letter-spacing:-.02em;color:#f8fafc}
+.hero p{margin:6px 0 0;color:var(--dim);font-size:12.5px}
+.hero code{color:var(--accent)}
+.stats{display:flex;gap:22px;margin:0;flex-wrap:wrap}
+.stats div{text-align:right}
+.stats dt{font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint)}
+.stats dd{margin:2px 0 0;font-size:18px;color:#f8fafc}
+.stats dd.warn{color:var(--warn)}
+ol#steps{list-style:none;margin:0;padding:0;position:relative}
+.step{position:relative;margin:0 0 10px;border:1px solid var(--line);background:linear-gradient(180deg,var(--panel2),var(--panel));border-radius:8px;overflow:hidden;transition:border-color .12s,transform .12s}
+.step:hover{border-color:var(--line2)}
+.step.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.step.hidden{display:none}
+.step .head{display:flex;align-items:center;gap:10px;width:100%;padding:9px 13px;background:none;border:0;text-align:left;cursor:pointer}
+.step .n{color:var(--accent);font-size:12px;min-width:26px}
+.kind{font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;padding:2px 7px;border-radius:3px;border:1px solid}
+.kind.tool{color:var(--accent);border-color:#1e5c86;background:rgba(56,189,248,.08)}
+.kind.final{color:var(--ok);border-color:#1d6b55;background:rgba(52,211,153,.08)}
+.kind.approval{color:var(--violet);border-color:#4c3d85;background:rgba(167,139,250,.08)}
+.kind.budget{color:var(--warn);border-color:#7a5a12;background:rgba(251,191,36,.08)}
+.kind.error{color:var(--bad);border-color:#7a2a2a;background:rgba(248,113,113,.08)}
+.toolname{color:#f8fafc;font-weight:600}
+.chip{margin-left:auto;color:var(--dim);font-size:11px;padding:1px 7px;border:1px solid var(--line);border-radius:999px}
+.chev{color:var(--faint);transition:transform .12s;font-size:14px}
+.step.open .chev{transform:rotate(90deg)}
+.body{display:none;border-top:1px solid var(--line);padding:10px 14px 12px}
+.step.open .body{display:block}
+.row{display:grid;grid-template-columns:64px 1fr;gap:10px;padding:3px 0}
+.k{color:var(--faint);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;padding-top:2px}
+.row pre,.row code{margin:0;white-space:pre-wrap;word-break:break-word;color:#c9e6fb;font:inherit}
+.row code{background:rgba(56,189,248,.06);padding:1px 6px;border-radius:3px;display:inline-block}
+.hash{display:flex;gap:8px;align-items:baseline;margin-top:8px;padding-top:7px;border-top:1px dashed var(--line);font-size:11px;color:var(--faint)}
+.hash code{color:#5884a8;word-break:break-all}
+.hash button{margin-left:auto;background:none;border:1px solid var(--line);border-radius:4px;color:var(--dim);font-size:11px;padding:1px 7px;cursor:pointer}
+.hash button:hover{border-color:var(--accent);color:var(--accent)}
+.empty{border:1px dashed var(--line);border-radius:8px;padding:28px;text-align:center;color:var(--dim)}
+.rail-note{display:flex;gap:16px;flex-wrap:wrap;color:var(--faint);font-size:11.5px;margin-top:20px}
+kbd{border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 5px;font-size:11px;color:var(--dim)}
+footer{margin-top:26px;color:var(--faint);font-size:11.5px;border-top:1px solid var(--line);padding-top:14px;display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap}
+@media (max-width:640px){.bar{flex-wrap:wrap}#q{width:100%;order:3}.row{grid-template-columns:1fr}.stats{gap:14px}}
+"#
+
+const CONSOLE_JS: str = r#"
+(function(){
+  var steps=[].slice.call(document.querySelectorAll('.step'));
+  var q=document.getElementById('q');
+  var cur=-1;
+  function visible(){return steps.filter(function(s){return !s.classList.contains('hidden')})}
+  function activate(i){var v=visible();if(!v.length)return;cur=Math.max(0,Math.min(v.length-1,i));steps.forEach(function(s){s.classList.remove('active')});v[cur].classList.add('active');v[cur].scrollIntoView({block:'nearest'});}
+  function toggle(s,open){if(open===undefined)open=!s.classList.contains('open');s.classList.toggle('open',open);var h=s.querySelector('.head');if(h)h.setAttribute('aria-expanded',open?'true':'false');}
+  steps.forEach(function(s){var h=s.querySelector('.head');if(h)h.addEventListener('click',function(){toggle(s)});s.addEventListener('click',function(e){if(e.target.closest('.hash button'))return;var idx=visible().indexOf(s);if(idx>=0)cur=idx;});});
+  document.querySelectorAll('.hash button').forEach(function(b){b.addEventListener('click',function(){var t=b.getAttribute('data-copy')||'';if(navigator.clipboard)navigator.clipboard.writeText(t);b.textContent='copied';setTimeout(function(){b.textContent='copy'},1200);});});
+  document.addEventListener('keydown',function(e){
+    if(e.target===q){if(e.key==='Escape'){q.value='';q.dispatchEvent(new Event('input'));q.blur();}return;}
+    if(e.key==='j'||e.key==='ArrowDown'){e.preventDefault();activate(cur+1);}
+    else if(e.key==='k'||e.key==='ArrowUp'){e.preventDefault();activate(cur-1);}
+    else if(e.key==='Enter'||e.key===' '){e.preventDefault();var v=visible();if(cur>=0&&v[cur])toggle(v[cur]);}
+    else if(e.key==='e'){var all=steps.every(function(s){return s.classList.contains('open')});steps.forEach(function(s){toggle(s,!all)});}
+    else if(e.key==='/'){e.preventDefault();q.focus();}
+  });
+  if(q)q.addEventListener('input',function(){var t=q.value.toLowerCase();steps.forEach(function(s){var hit=!t||s.getAttribute('data-text').indexOf(t)>=0;s.classList.toggle('hidden',!hit);});if(cur>=0)activate(cur);});
+})();
+"#
+
 /// One console page (self-contained HTML) for a journal: the chain verdict,
-/// one card per step, the tool call and its result. Pure string building, so
-/// it is testable without a browser or a network.
+/// a filterable step timeline, keyboard navigation and the pinned schema hash
+/// of every approval. Pure string building plus one small inline script.
 pub fn console_html(journal: Vec<JournalRecord>, source: str) -> str {
     let problems = verify_chain(journal)
     let replayed = replay_problems(journal)
     let ok = problems.len() == 0 && replayed.len() == 0
-    let verdict: str = if ok { "verified" } else { "BROKEN" }
-    let badge: str = if ok { "#22c55e" } else { "#ef4444" }
-    let model: str = if journal.len() > 0 { journal[0].model.clone() } else { "—".clone() }
+    let verdict: str = if ok { "chain verified" } else { "chain broken" }
+    let verdict_class: str = if ok { "ok" } else { "bad" }
+    let model: str = if journal.len() > 0 { journal[0].model.clone() } else { "none".clone() }
+    let tokens: u64 = 0
+    let tools: u64 = 0
+    let approvals: u64 = 0
+    for r in journal {
+        tokens = tokens + r.tokens
+        if r.kind == "tool" { tools = tools + 1 }
+        if r.kind == "approval" { approvals = approvals + 1 }
+    }
     let rows: str = ""
     for r in journal {
-        let kind_class: str = r.kind.clone()
-        let detail: str = if r.tool != "" {
-            "<div class=\"io\"><span class=\"k\">args</span><code>${esc_html(r.args)}</code></div><div class=\"io\"><span class=\"k\">result</span><pre>${esc_html(r.result)}</pre></div>"
+        let kc: str = if r.kind == "final" { "final".clone() } else if r.kind == "approval" { "approval".clone() } else if r.kind == "budget_exceeded" { "budget".clone() } else if r.kind == "error" { "error".clone() } else { "tool".clone() }
+        let tool_pill: str = if r.tool != "" { "<span class=\"toolname\">${esc_html(r.tool)}</span>" } else { "" }
+        let tok_chip: str = if r.tokens > 0 { "<span class=\"chip\">${r.tokens} tok</span>" } else { "<span class=\"chip\">&nbsp;</span>" }
+        let body: str = ""
+        if r.tool != "" {
+            body = "${body}<div class=\"row\"><span class=\"k\">args</span><pre>${esc_html(r.args)}</pre></div><div class=\"row\"><span class=\"k\">result</span><pre>${esc_html(r.result)}</pre></div>"
         } else {
-            "<div class=\"io\"><span class=\"k\">answer</span><pre>${esc_html(r.result)}</pre></div>"
+            body = "${body}<div class=\"row\"><span class=\"k\">output</span><pre>${esc_html(r.result)}</pre></div>"
         }
-        let tool_badge: str = if r.tool != "" { "<span class=\"tool\">${esc_html(r.tool)}</span>" } else { "" }
-        rows = "${rows}<article class=\"step\"><div class=\"head\"><span class=\"n\">${r.step}</span><span class=\"kind ${kind_class}\">${esc_html(r.kind)}</span>${tool_badge}</div>${detail}<div class=\"hash\"><span>${esc_html(r.hash)}</span></div></article>"
+        let pin: str = ""
+        if r.schema_hash != "" {
+            pin = "<div class=\"row\"><span class=\"k\">pinned</span><code>${esc_html(r.schema_hash)}</code></div>"
+        }
+        let searchable: str = esc_html("${r.kind} ${r.tool} ${r.args} ${r.result} ${r.model}")
+        rows = "${rows}<li class=\"step\" data-text=\"${searchable}\"><button class=\"head\" type=\"button\" aria-expanded=\"false\"><span class=\"n\">${r.step}</span><span class=\"kind ${kc}\">${esc_html(r.kind)}</span>${tool_pill}${tok_chip}<span class=\"chev\">></span></button><div class=\"body\">${body}${pin}<div class=\"hash\"><span>hash</span><code>${esc_html(r.hash)}</code><button type=\"button\" data-copy=\"${esc_html(r.hash)}\">copy</button></div></div></li>"
     }
-    let css: str = "*{box-sizing:border-box}html{background:#08111f}body{margin:0;background:#08111f;color:#e0f2fe;font:14.5px/1.6 ui-monospace,'SF Mono',Menlo,monospace}main{max-width:900px;margin:0 auto;padding:28px 22px 60px}header{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;border-bottom:1px solid #1b3a5c;padding-bottom:14px}h1{margin:0;font-size:34px;color:#f8fafc;letter-spacing:-.01em}h1::before{content:'> ';color:#38bdf8}h1 small{font-size:12px;color:#5eaaa1;font-weight:400}.badge{font-size:12px;padding:2px 9px;border:1px solid ${badge};color:${badge}}.meta{display:flex;gap:22px;flex-wrap:wrap;color:#7dd3fc;font-size:12.5px;margin:16px 0 26px}.meta b{color:#f8fafc;font-weight:600}.step{border:1px solid #1b3a5c;background:#0c1c33;margin:0 0 12px}.head{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid #1b3a5c;font-size:12.5px}.n{color:#38bdf8}.kind{text-transform:uppercase;letter-spacing:.07em;font-size:11px;color:#5eaaa1}.kind.final{color:#7dd3fc}.tool{color:#f8fafc;border:1px solid #1e4f7a;padding:1px 6px;font-size:11.5px}.io{padding:9px 12px}.k{display:block;color:#2477a8;font-size:11px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:3px}pre{margin:0;white-space:pre-wrap;word-break:break-word;color:#bae6fd;font:inherit}code{color:#bae6fd}.hash{padding:6px 12px;border-top:1px solid #16304d;color:#2c5d86;font-size:11px;word-break:break-all}footer{color:#2c5d86;font-size:11.5px;margin-top:22px}"
+    let empty: str = ""
+    if journal.len() == 0 {
+        empty = "<div class=\"empty\">This journal is empty. Run a prompt with trail, then open its journal here.</div>"
+    }
     let out: str = ""
-    out = "${out}<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>trail — journal console</title><style>${css}</style></head><body><main><header><h1>trail <small>journal console</small></h1><span class=\"badge\">${verdict}</span></header><div class=\"meta\"><span>source <b>${esc_html(source)}</b></span><span>records <b>${journal.len()}</b></span><span>model <b>${esc_html(model)}</b></span><span>chain problems <b>${problems.len()}</b></span><span>replay problems <b>${replayed.len()}</b></span></div>${rows}<footer>hash chain verified by trail · replay re-runs each tool call offline</footer></main></body></html>"
+    out = "${out}<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>trail - journal console</title><style>${CONSOLE_CSS}</style></head><body>"
+    out = "${out}<div class=\"bar\"><a class=\"mark\" href=\"#\" onclick=\"return false\">trail</a><span class=\"sub\">journal console</span><input id=\"q\" type=\"search\" placeholder=\"Filter steps  /\" aria-label=\"Filter steps\"><span class=\"verdict ${verdict_class}\">${verdict}</span></div>"
+    out = "${out}<main><header class=\"hero\"><div><h1>Run journal</h1><p>source <code>${esc_html(source)}</code> - model <code>${esc_html(model)}</code></p></div>"
+    out = "${out}<dl class=\"stats\"><div><dt>records</dt><dd>${journal.len()}</dd></div><div><dt>tools</dt><dd>${tools}</dd></div><div><dt>tokens</dt><dd>${tokens}</dd></div><div><dt>approvals</dt><dd>${approvals}</dd></div><div><dt>chain</dt><dd class=\"${if ok { "ok".clone() } else { "warn".clone() }}\">${problems.len()}</dd></div></dl></header>"
+    out = "${out}<ol id=\"steps\">${rows}</ol>${empty}"
+    out = "${out}<div class=\"rail-note\"><span><kbd>j</kbd> <kbd>k</kbd> move</span><span><kbd>enter</kbd> expand</span><span><kbd>e</kbd> expand all</span><span><kbd>/</kbd> filter</span></div>"
+    out = "${out}<footer><span>Each record is chained to the previous hash. Replay re-runs every tool call offline - ${replayed.len()} replay problem(s).</span><span>trail</span></footer></main>"
+    out = "${out}<script>${CONSOLE_JS}</script></body></html>"
     out
 }
 
@@ -423,9 +866,9 @@ test "the console page escapes record text and flags a broken chain" {
     let journal: Vec<JournalRecord> = Vec.new()
     push_record(mut journal, 0, "final", "stub", "", "", "<script>alert(1)</script>")
     let bad: Vec<JournalRecord> = Vec.new()
-    bad.push(JournalRecord { step: 0, kind: "final", model: "stub", tool: "", args: "", result: "<script>alert(1)</script>", prev: "genesis", hash: "not-the-hash" })
+    bad.push(JournalRecord { step: 0, kind: "final", model: "stub", tool: "", args: "", result: "<script>alert(1)</script>", prev: "genesis", hash: "not-the-hash", tokens: 0, schema_hash: "" })
     let html = console_html(bad, "bad.jsonl")
-    assert html.contains("BROKEN")
+    assert html.contains("chain broken")
     assert html.contains("&lt;script&gt;")
     assert !html.contains("<script>alert(1)</script>")
 }
@@ -435,4 +878,98 @@ test "the request body carries the model and the tool schemas" {
     assert body.contains("qwen-test")
     assert body.contains("\"tools\"")
     assert body.contains("\"count\"")
+}
+
+test "a pinned approval denies unlisted tools and drifted schema hashes" {
+    let policy: Vec<Grant> = Vec.new()
+    policy.push(Grant { tool: "echo".clone(), schema_hash: schema_hash("echo") })
+    assert approval_decision(policy, "echo") == ""
+    assert approval_decision(policy, "count").starts_with("deny:")
+    assert approval_decision(policy, "unknown_tool").starts_with("deny:")
+    let stale: Vec<Grant> = Vec.new()
+    stale.push(Grant { tool: "echo".clone(), schema_hash: "an-older-hash".clone() })
+    assert approval_decision(stale, "echo").starts_with("drift:")
+    assert schema_hash("echo") != schema_hash("count")
+}
+
+test "the policy file round-trips a grant per tool" {
+    let text = policy_text()
+    let grants = parse_policy(text)
+    assert grants.len() == tool_specs().len()
+    assert policy_lookup(grants, "count") == schema_hash("count")
+    assert policy_lookup(grants, "nope") == ""
+}
+
+test "a guarded loop journals an allowed approval carrying the schema hash" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"count","arguments":"{\"text\":\"hello\"}"}}]},"finish_reason":"tool_calls"}]}"#)
+        let opts = plain_options(1)
+        opts.guarded = true
+        opts.policy = parse_policy(policy_text())
+        let res = run_agent_with("https://ollama.test/v1/chat/completions", "stub", "count hello", opts)
+        assert res.journal.len() == 2
+        assert res.journal[0].kind == "approval"
+        assert res.journal[0].result == "allowed"
+        assert res.journal[0].schema_hash == schema_hash("count")
+        assert res.journal[1].kind == "tool"
+        assert res.journal[1].result == "5"
+        assert verify_chain(res.journal).len() == 0
+    }
+}
+
+test "a guarded loop denies a tool that is not in the policy" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"count","arguments":"{\"text\":\"hello\"}"}}]},"finish_reason":"tool_calls"}]}"#)
+        let policy: Vec<Grant> = Vec.new()
+        let opts = plain_options(1)
+        opts.guarded = true
+        opts.policy = policy
+        let res = run_agent_with("https://ollama.test/v1/chat/completions", "stub", "count hello", opts)
+        assert res.journal.len() == 1
+        assert res.journal[0].kind == "approval"
+        assert res.journal[0].result.starts_with("denied:")
+        assert verify_chain(res.journal).len() == 0
+    }
+}
+
+test "a budget stop writes budget_exceeded instead of another step" {
+    let replies: Vec<ToolCallPlan> = Vec.new()
+    replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hello"}"# })
+    replies.push(ToolCallPlan { content: "", tool: "echo", args: r#"{"text":"hello"}"# })
+    replies.push(ToolCallPlan { content: "done", tool: "", args: "" })
+    let res = run_stub_budget(replies, 8, "stub", 20, blood_tokenizer.empty_vocab())
+    assert res.journal.len() == 2
+    assert res.journal[0].kind == "tool"
+    assert res.journal[0].tokens == 16
+    assert res.journal[1].kind == "budget_exceeded"
+    assert res.content == ""
+    assert verify_chain(res.journal).len() == 0
+}
+
+test "a session trims to the last entries and injects facts" {
+    let entries: Vec<SessionEntry> = Vec.new()
+    let i: u64 = 0
+    while i < 5 {
+        entries.push(SessionEntry { role: "user".clone(), content: "m${i}".clone() })
+        i = i + 1
+    }
+    let trimmed = trim_session(entries, 3)
+    assert trimmed.len() == 3
+    assert trimmed[0].content == "m2"
+    let transcript = session_transcript(trimmed, "the sky is blue")
+    assert transcript.contains("Known facts:")
+    assert transcript.contains("the sky is blue")
+    assert transcript.contains("user: m4")
+    let back = parse_session(session_text(entries))?
+    assert back.len() == 5
+}
+
+test "resume transcript carries earlier tool results and the answer" {
+    let replies: Vec<ToolCallPlan> = Vec.new()
+    replies.push(ToolCallPlan { content: "", tool: "count", args: r#"{"text":"hello"}"# })
+    replies.push(ToolCallPlan { content: "It is 5.", tool: "", args: "" })
+    let res = run_stub_loop(replies, 4, "stub")
+    let t = resume_transcript(res.journal)
+    assert t.contains("The tool count returned: 5")
+    assert t.contains("Your earlier answer: It is 5.")
 }

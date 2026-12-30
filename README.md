@@ -4,14 +4,16 @@
 
 <img src="docs/banner.svg" alt="trail — a hash-chained agent loop journal in Blood." width="100%">
 
-[![version](https://img.shields.io/badge/version-0.1.0-2dd4bf?style=flat-square)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.3.0-2dd4bf?style=flat-square)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-2dd4bf?style=flat-square)](LICENSE)
 [![language](https://img.shields.io/badge/language-Blood-2dd4bf?style=flat-square)](https://github.com/anomalyco/blood)
-[![tests](https://img.shields.io/badge/tests-9%20passed-2ea043?style=flat-square)](#tests)
+[![tests](https://img.shields.io/badge/tests-24%20passed-2ea043?style=flat-square)](#tests)
 
-**A chat loop with tools, and a journal you can verify.**
+**A chat loop with tools, a journal you can verify, and approvals pinned to the tool you approved.**
 
 </div>
+
+[Site page](https://novaterraventures.digital/trail/) · [Journal console](https://novaterraventures.digital/trail/console.html)
 
 `trail` is an agent loop written in [Blood](https://github.com/anomalyco/blood). It sends a prompt
 to an OpenAI-compatible `/v1/chat/completions` endpoint (tested against local Ollama), runs the
@@ -21,13 +23,27 @@ calls without a model.
 
 ## What it does
 
-- `run_agent(endpoint, model, prompt, max_steps)` — the chat loop; tool calls run locally (`echo`,
-  `count`, `upper`), results are fed back until the model answers with no tool.
-- `push_record(...)` — appends a `JournalRecord` whose `hash` is BLAKE3 of
-  `prev + record body`; the next record's `prev` is that hash. First record's `prev` is `genesis`.
-- `verify_chain(journal)` — recomputes every hash and link; returns problem strings.
-- `replay_problems(journal)` — re-executes each `tool` record and compares the recorded result.
-- `demo` runs the scripted stub loop, no network needed.
+- **The loop** — `run_agent` / `run_agent_with`: tool calls run locally (`echo`, `count`, `upper`),
+  results are fed back until the model answers with no tool.
+- **The journal** — every step is a `JournalRecord` whose `hash` is BLAKE3 of `prev + record
+  body`; the next record's `prev` is that hash. `verify_chain` recomputes it all; `replay_problems`
+  re-executes each tool record offline.
+- **Schema-pinned approvals** (`guard`) — a deny-by-default policy file lists `tool schema_hash`.
+  A remembered grant matches only the exact tool definition it was approved for. If the tool's
+  schema changes (e.g. an argument is widened), the call is denied with `drift:` and an
+  `approval` record carrying the new `schema_hash` is chained into the journal. The name is not
+  the tool. ([arXiv:2612.25397](https://arxiv.org/abs/2612.25397))
+- **Token budget** (`budget`) — count each step with the byte-level BPE tokenizer (vendored from
+  [blast](https://github.com/Mr-Process/blast)), write `tokens` into the record, and stop with a
+  `budget_exceeded` record before the call that would cross the cap.
+- **Session memory** (`session`) — a JSONL conversation store with `--continue` semantics,
+  context trimming, and a facts file injected into the prompt.
+- **Resume** (`resume`) — continue a verified journal from its last step; a broken chain is
+  refused.
+- **Model fallback** — `chat model1,model2,...` tries each model in order; the model that
+  answered is recorded on every step.
+- **Console** — one self-contained HTML page: filterable step timeline, keyboard navigation
+  (`j`/`k`, `enter`, `e`, `/`), copyable hashes, pinned schema hash per approval.
 
 ## Build and run
 
@@ -45,49 +61,71 @@ blood build blood_agent_journal_cli.main
 
 ## Usage
 
-Live against Ollama (needs `allow_http` and `allow_private_ips`; the CLI provides
-`http.ClientFetch` for that):
+```sh
+trail chat MODEL[,FALLBACK...] PROMPT [ENDPOINT] [JOURNAL]
+trail guard MODEL PROMPT POLICY [ENDPOINT] [JOURNAL]
+trail budget MODEL PROMPT MAX_TOKENS [ENDPOINT] [JOURNAL] [VOCAB]
+trail session SESSIONFILE PROMPT [ENDPOINT] [MODEL]
+trail resume JOURNAL PROMPT [ENDPOINT] [MODEL]
+trail verify FILE
+trail replay FILE
+trail console JOURNAL.jsonl [OUT.html]
+trail schema            # tool name + schema hash
+trail policy            # a ready-to-edit policy file for the current tools
+trail demo              # scripted stub loop, no network
+```
+
+### Guard: approvals pinned to the schema
 
 ```sh
-$ ./blood_agent_journal_cli chat qwen35-9b-abliterate:32k \
-    "Use the count tool on the text hello, then tell me the count." \
-    http://127.0.0.1:11434/v1/chat/completions ./run-journal.jsonl
-The count tool determined that the text "hello" contains 5 bytes. So the answer is: 5!
-journal: ./run-journal.jsonl (2 records)
+$ ./blood_agent_journal_cli policy > trail-policy.txt     # echo/count/upper, pinned
+$ ./blood_agent_journal_cli guard qwen4-35b-a3b-abliterate:32k \
+    "Use the count tool on the text hello, then answer with the number." \
+    trail-policy.txt http://127.0.0.1:11434/v1/chat/completions run.jsonl
+5
+journal: run.jsonl (3 records)
 
-$ ./blood_agent_journal_cli verify ./run-journal.jsonl
-records: 2
+$ ./blood_agent_journal_cli verify run.jsonl
+records: 3
 chain problems: 0
 replay problems: 0
 OK
 ```
 
-The journal produced by that run:
+The run journals an `approval` record (`result: allowed`, `schema_hash: 9924…f6d79b`) before the
+`tool` record, then the `final`. With an empty or mismatched policy the same loop writes
+`approval` with `result: denied: …` or `drift: …` and does not run the tool.
 
-```json
-{"step":0,"kind":"tool","model":"qwen35-9b-abliterate:32k","tool":"count","args":"{\"text\":\"hello\"}","result":"5","prev":"genesis","hash":"67144fc8b9dfa2db1abd49ba3f70015fc42d2c2da7ba5b48244bd4e2cb4284f0"}
-{"step":1,"kind":"final","model":"qwen35-9b-abliterate:32k","tool":"","args":"","result":"The count tool determined that the text \"hello\" contains 5 bytes. So the answer is: 5!","prev":"67144fc8b9dfa2db1abd49ba3f70015fc42d2c2da7ba5b48244bd4e2cb4284f0","hash":"fc37be2a63d48a98cd22e30919fcb1fd218841d5da5a3726e9c8abc92b534c4e"}
-```
-
-Offline:
+### Budget
 
 ```sh
-$ ./blood_agent_journal_cli demo
-content: The count is 5.
-{"step":0,"kind":"tool","model":"stub","tool":"count","args":"{\"text\":\"hello\"}","result":"5","prev":"genesis","hash":"1a7399072853bef38d95fb2ba77f43c9820c70ea02927503eb45fde911cd93b0"}
-{"step":1,"kind":"final","model":"stub","tool":"","args":"","result":"The count is 5.","prev":"1a7399072853bef38d95fb2ba77f43c9820c70ea02927503eb45fde911cd93b0","hash":"bfae9dfb418c28464372485712efcf69be0ff0be5d93964d845b4163ac5d83f3"}
-verify: 0 problems
+$ ./blood_agent_journal_cli budget qwen4-35b-a3b-abliterate:32k "Use the count tool on hello, then answer." \
+    200 http://127.0.0.1:11434/v1/chat/completions run.jsonl
 ```
 
-## Console
+Each step carries its token count (66 tool, 115 final on the guarded run above). When the next
+step would cross the cap, the loop writes a `budget_exceeded` record and stops — the cap is
+enforced before the call, not after.
 
-`console` renders a journal as one self-contained HTML page: the chain verdict, a card per
-step with the tool call and its result, and the replay verdict. No server, no JavaScript.
+### Session memory
 
 ```sh
-$ ./blood_agent_journal_cli console run-journal.jsonl docs/console.html
-console: docs/console.html (2 records)
+$ ./blood_agent_journal_cli session chat.jsonl "My name is Jon and I am testing session memory." … qwen4-35b-a3b-abliterate:32k
+$ ./blood_agent_journal_cli session chat.jsonl "What is my name?" …
+I'm remembering it from earlier in this conversation — ... Jon!
 ```
+
+The session file is JSONL (`{"role","content"}`), trimmed to the last 24 entries per prompt and
+200 on disk; `chat.jsonl.facts` (plain text) is injected as a "Known facts" block.
+
+### Console
+
+```sh
+$ ./blood_agent_journal_cli console run.jsonl docs/console.html
+console: docs/console.html (3 records)
+```
+
+![trail journal console](docs/console.png)
 
 ## Tests
 
@@ -98,20 +136,23 @@ $ blood check
 ok: check
 
 $ blood test
-ok listed=0 picked=11 executed=9 passed=11 failed=0 skipped=0 refused=0 cached=2
+ok listed=0 picked=24 executed=15 passed=24 failed=0 skipped=0 refused=0 cached=9
 ```
 
-The suite covers tool dispatch, hash-chain verification and tamper detection, JSONL round trip,
-the stub loop, max-step stop, request body content, and the chat endpoint parse (stubbed HTTP).
+Covers tool dispatch, hash-chain verify and tamper detection, journal and session round trips,
+the stub loop, max-step and budget stops, schema-pin approval deny/drift, the guarded loop's
+approval records, resume transcript, console rendering and escaping, and the chat endpoint parse
+(stubbed HTTP).
 
 ![trail running in a terminal](docs/screenshot.png)
 
 ## Originality
 
 `pulse` (blood-agents) is a loop skeleton that posts `{prompt, step}` to a custom endpoint and
-dispatches `echo`/`count`, with no chat-completions protocol, no journal and no replay. This
-is the first Blood agent loop with an OpenAI-compatible chat endpoint, a hash-chained JSONL
-step journal and an offline replay/verify path.
+dispatches `echo`/`count`, with no chat-completions protocol, no journal and no replay. This is
+the first Blood agent loop with an OpenAI-compatible chat endpoint, a hash-chained JSONL step
+journal, offline replay/verify, approvals pinned to a tool's definition hash, an inline token
+budget, session memory, resume, and a keyboard-driven journal console.
 
 ## License
 
